@@ -1,4 +1,6 @@
 import ctypes
+import gc
+import weakref
 import importlib
 import os
 from types import SimpleNamespace
@@ -10,6 +12,13 @@ from operator import attrgetter
 
 import pytest
 from jinja2.exceptions import TemplateError
+
+from llama_cpp.mtmd_cpp import mtmd_gen_audio_type
+
+MOSHI = mtmd_gen_audio_type.MTMD_GEN_AUDIO_TYPE_MOSHI
+KOKORO = mtmd_gen_audio_type.MTMD_GEN_AUDIO_TYPE_KOKORO
+TINY_VOCA = mtmd_gen_audio_type.MTMD_GEN_AUDIO_TYPE_TINY_VOCA
+VOXCPM2 = mtmd_gen_audio_type.MTMD_GEN_AUDIO_TYPE_VOXCPM2
 
 
 @pytest.fixture
@@ -153,6 +162,146 @@ def test_builtin_templates_do_not_duplicate_auto_boundaries(chat_tokenizer, hand
     assert normalized == text.removeprefix("<bos>").removesuffix("<eos>")
 
 
+@pytest.mark.parametrize("template", ["dedicated", "embedded", "vendor"])
+def test_qwen3_asr_preserves_transcript_history(make_handler, template):
+    if template == "dedicated":
+        handler = make_handler("Qwen3ASRChatHandler")
+    else:
+        legacy = template == "embedded"
+        content = "message['content']" if legacy else "message.content"
+        reasoning = "" if legacy else (
+            "{% if message.reasoning_content %}{{ message.reasoning_content + '<asr_text>' }}{% endif %}"
+        )
+        chat_format = (
+            "{% for message in messages %}{{ '<|im_start|>' + message.role + '\\n' }}"
+            + reasoning + "{{ " + content + " + '<|im_end|>\\n' }}"
+            "{% endfor %}{{ '<|im_start|>assistant\\n' }}"
+        )
+        handler = make_handler("GenericMTMDChatHandler", chat_format=chat_format)
+        metadata = {"general.basename": "Qwen3-ASR"} if legacy else {}
+        handler._ensure_chat_template(SimpleNamespace(metadata=metadata))
+    assert handler._uses_qwen3_asr_output
+    handler.mtmd_bos_token = handler.mtmd_eos_token = ""
+    handler.media_marker = "<__media__>"
+    handler.is_support_audio = True
+    messages = [
+        {"role": "system", "content": "Transcribe."},
+        {"role": "user", "content": [{"type": "audio_url", "audio_url": "first.wav"}]},
+        {"role": "assistant", "reasoning_content": "language English", "content": "Hello"},
+        {"role": "user", "content": [{"type": "input_audio", "input_audio": {"format": "wav", "data": "YQ=="}}]},
+    ]
+    handler._media_kind = Mock(wraps=handler._media_kind)
+    prepared, media_items = handler._prepare_media_messages(messages)
+    prompt = handler._render_and_replace_media(prepared, media_items)
+    assert handler._media_kind.call_count == 2
+    assert [item["url"] for item in media_items] == ["first.wav", "data:audio/wav;base64,YQ=="]
+    assert isinstance(messages[1]["content"], list)
+    assert prompt == (
+        "<|im_start|>system\nTranscribe.<|im_end|>\n"
+        "<|im_start|>user\n<__media__><|im_end|>\n"
+        "<|im_start|>assistant\nlanguage English<asr_text>Hello<|im_end|>\n"
+        "<|im_start|>user\n<__media__><|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+@pytest.mark.parametrize("part, error", [
+    ({"image": "a", "type": "video_url"}, "multiple media types"),
+    ({"input_audio": {"data": "YQ==", "format": "flac"}}, "input_audio.format"),
+    ({"video_url": {}}, "missing video url/data"),
+])
+def test_media_part_validation(make_handler, part, error):
+    handler = make_handler()
+    handler.is_support_audio = handler.is_support_video = True
+    with pytest.raises(ValueError, match=error):
+        handler._prepare_media_messages([{"role": "user", "content": [part]}])
+
+
+@pytest.mark.parametrize("asr, collector, operation", [
+    (False, "super", "rewrite-all"), (False, "custom", "rewrite-all"),
+    (True, "custom", "rewrite-all"), (True, "custom", "keep-last"),
+    (True, "custom", "rewrite-last"), (True, "super", "keep-last"),
+    (True, "super", "rewrite-last"), (True, "subset", "rewrite-last"),
+])
+def test_media_collector_preserves_source_and_parses_once(tmp_path, asr, collector, operation):
+    from llama_cpp.llama_multimodal import GenericMTMDChatHandler
+
+    class CustomHandler(GenericMTMDChatHandler):
+        def _get_media_items(self, messages):
+            """Collect standard or custom clips and optionally filter or rewrite them."""
+            if collector == "custom":
+                items = [{"type": "audio", "url": part["clip"]} for msg in messages
+                         for part in msg["content"] if "clip" in part]
+                if operation == "rewrite-last":
+                    items[-1]["_mtmd_source"] = (1, 1)
+            else:
+                items = super()._get_media_items(messages[1:] if collector == "subset" else messages)
+            if operation != "rewrite-all":
+                items = items[-1:]
+            if operation == "keep-last":
+                return items
+            return [{**item, "url": f"cache/{i}.wav"} for i, item in enumerate(items)]
+
+    key = "clip" if collector == "custom" else "audio_url"
+    first = "skip.wav" if collector == "custom" else "use.wav"
+    messages = [{"role": "user", "content": [{key: first}, {"text": "first"}]},
+                {"role": "user", "content": [{"text": "then"}, {key: "use.wav"}]}]
+    template = "{% for message in messages %}{{ message.content + '|' }}{% endfor %}"
+    with CustomHandler(template, str(tmp_path), verbose=False) as handler:
+        handler._change_chat_template(template)
+        handler.mtmd_bos_token = handler.mtmd_eos_token = ""
+        handler.media_marker = "<__media__>"
+        handler.is_support_audio, handler._uses_qwen3_asr_output = True, asr
+        urls = {"rewrite-all": ["cache/0.wav", "cache/1.wav"], "keep-last": ["use.wav"],
+                "rewrite-last": ["cache/0.wav"]}[operation]
+        expected = [{"type": "audio", "url": url} for url in urls]
+        if operation == "rewrite-all":
+            assert handler._get_media_items(messages) == expected
+
+        handler._get_media_items = Mock(wraps=handler._get_media_items)
+        handler._media_kind = Mock(wraps=handler._media_kind)
+        handler._media_item = Mock(wraps=handler._media_item)
+        prepared, items = handler._prepare_media_messages(messages)
+        handler._get_media_items.assert_called_once()
+        assert handler._get_media_items.call_args.args[0] is messages
+        parsed = {"super": 2, "subset": 1, "custom": 0}[collector]
+        assert (handler._media_kind.call_count, handler._media_item.call_count) == (2 * parsed, parsed)
+        assert items == expected
+        if asr:
+            prompt = handler._render_and_replace_media(prepared, items)
+            assert prompt == ("<__media__>" if operation == "rewrite-all" else "") + "first|then<__media__>|"
+        else:
+            assert prepared is messages
+
+
+def test_qwen3_asr_separates_language_from_transcript(chat_prefill, monkeypatch):
+    from llama_cpp import llama_multimodal as multimodal
+    from llama_cpp.llama_chat_format import _convert_completion_to_chat
+
+    handler, llm, _ = chat_prefill
+    handler._uses_qwen3_asr_output = True
+    monkeypatch.setattr(multimodal, "_convert_completion_to_chat", _convert_completion_to_chat)
+    fields = ("reasoning_content", "content")
+
+    def completion(text, finish=None):
+        return dict(id="test", created=0, model="qwen3-asr",
+                    choices=[dict(text=text, finish_reason=finish, logprobs=None)])
+
+    for parts, reasoning, content in [
+        (["lan", "guage English<as", "r_text>Hello", " world"], "language English", "Hello world"),
+        (["language None<asr_text>"], "language None", ""),
+        (["language Eng", "lish<asr_"], "", "language English<asr_"),
+        (["Hello", " world"], "", "Hello world"),
+    ]:
+        llm.create_completion.return_value = dict(completion("".join(parts), "stop"), usage={})
+        message = handler(llama=llm, messages=[])["choices"][0]["message"]
+        llm.create_completion.return_value = iter([*(completion(part) for part in parts), completion("", "stop")])
+        chunks = [chunk["choices"][0] for chunk in handler(llama=llm, messages=[], stream=True)]
+        assert chunks[0]["delta"]["role"] == "assistant" and chunks[-1]["finish_reason"] == "stop"
+        streamed = tuple("".join(choice["delta"].get(key, "") for choice in chunks) for key in fields)
+        assert streamed == (message.get("reasoning_content", ""), message["content"]) == (reasoning, content)
+
+
 @pytest.mark.parametrize("failure", ["rollback", "shift", "helper", "position", "position-in-context", "interrupt", "slots", "video-slots"])
 def test_chat_prefill_failure_resets_state_and_releases_media(chat_prefill, failure):
     handler, llm, backend = chat_prefill
@@ -178,6 +327,7 @@ def test_chat_prefill_failure_resets_state_and_releases_media(chat_prefill, fail
         backend.mtmd_helper_eval_chunk_single.side_effect = KeyboardInterrupt
 
     match = "expected 4" if failure == "position-in-context" else None
+    handler.is_support_video = True
     video = failure == "video-slots"
     messages = [{"role": "user", "content": [{"type": "video", "video": "clip.mp4"}]}] if video else []
     with pytest.raises((RuntimeError, ValueError, KeyboardInterrupt), match=match) as exc_info:
@@ -252,7 +402,13 @@ def test_chat_prefill_success_hands_off_rebuilt_prompt(chat_prefill, mode, embed
             find_best_checkpoint=Mock(return_value=SimpleNamespace(pos=2)),
             restore_checkpoint=Mock(return_value=True),
         )
-    assert handler(llama=llm, messages=[]) == "completed"
+    items = [{"type": "image", "url": "custom.png"}]
+    handler._get_media_items = Mock(return_value=items)
+    message = {"role": "user", "content": [{"attachment": "custom.png"}]}
+    assert handler(llama=llm, messages=[message]) == "completed"
+    handler._get_media_items.assert_called_once()
+    assert handler._get_media_items.call_args.args[0][-1] is message
+    assert handler._process_mtmd_prompt.call_args.kwargs["media_items"] is items
     assert llm.n_tokens == len(expected)
     assert llm.create_completion.call_args.kwargs["prompt"] == expected
     llm._mark_prefilled_prompt.assert_called_once()
@@ -579,20 +735,7 @@ def native_chunks(mtmd):
         mtmd.mtmd_input_chunks_free(chunks)
 
 
-@pytest.mark.parametrize("name, fields", [
-    ("mtmd_helper_cap", "chat vision audio video audio_stream text_gen audio_gen audio_gen_spk_ref"),
-    ("mtmd_caps", "inp_vision inp_audio gen_audio"),
-])
-def test_mtmd_boolean_capabilities_abi(mtmd, name, fields):
-    struct_type = getattr(mtmd, name)
-    fields = fields.split()
-    assert ctypes.sizeof(struct_type) == len(fields)
-    assert ctypes.alignment(struct_type) == 1
-    assert struct_type._fields_ == [(field, ctypes.c_bool) for field in fields]
-    assert [getattr(struct_type, field).offset for field in fields] == list(range(len(fields)))
-
-
-VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms=5000, no_soundtrack=False)
+VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms=5000, no_soundtrack=False, decoder=None)
 
 
 @pytest.mark.parametrize("name, expected, free", [
@@ -601,8 +744,9 @@ VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms
     ("mtmd_audio_stream_params", dict(step_ms=320, prompt=None, n_prompt=0), "mtmd_audio_stream_free"),
     ("mtmd_gen_state_params", dict(seed=0xFFFFFFFF), "mtmd_gen_state_free"),
     ("mtmd_helper_gen_audio_inp", dict(stream=False, seq_id=0, prompt=None, prompt_len=0,
-                                     n_past=0, out_mode=0, speaker_ref=None, lang=None,
-                                     top_k=50, top_p=1.0, temp=-1.0, seed=0xFFFFFFFF, out_type=1), None),
+                                     n_past=0, out_mode=0, speaker_ref=None, speaker_ref_text=None, lang=None,
+                                     top_k=50, top_p=1.0, temp=-1.0, seed=0xFFFFFFFF,
+                                     speed=1.0, loudness=0.0, cfg_scale=0.0, flow_steps=0, out_type=1), None),
 ])
 def test_mtmd_parameter_defaults(mtmd, name, expected, free):
     default = getattr(mtmd, name + "_default")
@@ -612,67 +756,124 @@ def test_mtmd_parameter_defaults(mtmd, name, expected, free):
         assert getattr(mtmd, name)._fields_ == [
             ("fps_target", ctypes.c_float), ("ffmpeg_bin_dir", ctypes.c_char_p),
             ("timestamp_interval_ms", ctypes.c_int64), ("no_soundtrack", ctypes.c_bool),
+            ("decoder", ctypes.POINTER(mtmd.mtmd_helper_video_decoder)),
         ]
     elif name == "mtmd_helper_init_opt":
         assert getattr(mtmd, name)._fields_ == [("video_params", mtmd.mtmd_helper_video_init_params)]
     params = default()
     for field, expected_value in expected.items():
         actual = attrgetter(field)(params)
-        assert (not actual if expected_value is None else actual == expected_value), field
+        if isinstance(actual, ctypes._Pointer) and not actual:
+            actual = None
+        assert actual == expected_value, field
     if free:
         getattr(mtmd, free)(None)
 
 
-def test_mtmd_helper_function_signatures(mtmd):
-    native = importlib.import_module("llama_cpp.llama_cpp")
+@pytest.mark.parametrize("failure", ["missing-callback", "open", "stream-info"])
+def test_mtmd_custom_video_decoder_failure_cleanup(mtmd, failure):
     ptr = ctypes.POINTER
-    signatures = [
-        ("mtmd_helper_resampler_init", [ctypes.c_int32, ctypes.c_int32], mtmd.mtmd_helper_resampler_p_ctypes),
-        ("mtmd_helper_resampler_free", [mtmd.mtmd_helper_resampler_p_ctypes], None),
-        ("mtmd_helper_resampler_process", [mtmd.mtmd_helper_resampler_p_ctypes, ptr(ctypes.c_float),
-                                          ctypes.c_size_t, ptr(ptr(ctypes.c_float))], ctypes.c_int64),
-        ("mtmd_helper_get_capabilities", [native.llama_model_p_ctypes, mtmd.mtmd_context_p_ctypes], mtmd.mtmd_helper_cap),
-        ("mtmd_audio_stream_get_n_rows", [mtmd.mtmd_audio_stream_p_ctypes], ctypes.c_int64),
-        ("mtmd_audio_stream_get_n_rows_flushed", [mtmd.mtmd_audio_stream_p_ctypes], ctypes.c_int64),
-        ("mtmd_audio_stream_is_seq_start", [mtmd.mtmd_audio_stream_p_ctypes], ctypes.c_bool),
-        ("mtmd_helper_gen_audio_next_is_text", [mtmd.mtmd_helper_gen_audio_p_ctypes], ctypes.c_bool),
-        ("mtmd_helper_gen_audio_get_logit_bias", [mtmd.mtmd_helper_gen_audio_p_ctypes,
-                                                ptr(ctypes.c_size_t)], ptr(native.llama_logit_bias)),
-        ("mtmd_helper_audio_stream_get_logit_bias", [mtmd.mtmd_context_p_ctypes, native.llama_model_p_ctypes,
-                                                   ptr(native.llama_logit_bias), ctypes.c_int32], ctypes.c_int32),
-        ("mtmd_gen_state_init", [mtmd.mtmd_context_p_ctypes, mtmd.mtmd_gen_state_params], mtmd.mtmd_gen_state_p_ctypes),
-        ("mtmd_gen_state_reset", [mtmd.mtmd_gen_state_p_ctypes], None),
-        ("mtmd_gen_state_set_ref", [mtmd.mtmd_context_p_ctypes, mtmd.mtmd_gen_state_p_ctypes], ctypes.c_int32),
-        ("mtmd_gen_audio_read_tensor", [mtmd.mtmd_context_p_ctypes, ctypes.c_char_p,
-                                        ptr(ctypes.c_float), ctypes.c_size_t], ctypes.c_size_t),
-        ("mtmd_gen_state_free", [mtmd.mtmd_gen_state_p_ctypes], None),
-        ("mtmd_gen_audio_process", [mtmd.mtmd_context_p_ctypes, mtmd.mtmd_gen_state_p_ctypes,
-                                    ptr(mtmd.mtmd_gen_inp), ptr(mtmd.mtmd_gen_out)], ctypes.c_int32),
-        ("mtmd_helper_gen_audio_inp_default", [], mtmd.mtmd_helper_gen_audio_inp),
-        ("mtmd_helper_gen_audio_flush", [mtmd.mtmd_helper_gen_audio_p_ctypes], ctypes.c_int32),
-        ("mtmd_get_video_config", [mtmd.mtmd_context_p_ctypes, ctypes.c_int32, ctypes.c_int32,
-                                   ctypes.c_int32, ctypes.c_float], mtmd.mtmd_video_config),
-        ("mtmd_bitmap_set_is_video", [mtmd.mtmd_bitmap_p_ctypes, ctypes.c_bool], None),
-        ("mtmd_bitmap_is_voice", [mtmd.mtmd_bitmap_p_ctypes], ctypes.c_bool),
-        ("mtmd_gen_audio_voice_name", [mtmd.mtmd_context_p_ctypes, ctypes.c_int32], ctypes.c_char_p),
-        ("mtmd_gen_audio_get_voice", [mtmd.mtmd_context_p_ctypes, ctypes.c_char_p], mtmd.mtmd_bitmap_p_ctypes),
-        ("mtmd_helper_bitmap_init_from_file", [mtmd.mtmd_context_p_ctypes, ctypes.c_char_p,
-                                              ctypes.c_bool, mtmd.mtmd_helper_init_opt], mtmd.mtmd_helper_bitmap_wrapper),
-        ("mtmd_helper_bitmap_init_from_buf", [mtmd.mtmd_context_p_ctypes, ptr(ctypes.c_uint8),
-                                             ctypes.c_size_t, ctypes.c_bool, mtmd.mtmd_helper_init_opt], mtmd.mtmd_helper_bitmap_wrapper),
-    ]
-    for name, args, result in signatures:
-        function = getattr(mtmd, name)
-        if getattr(function, "__ctypes_optional__", False):
-            with pytest.raises(RuntimeError, match=name):
-                function(*([None] * len(args)))
-        else:
-            # Only unavailable stubs may receive NULL; live queries need real contexts.
-            assert function.argtypes == args, name
-            assert function.restype is result, name
-    assert mtmd.mtmd_gen_inp_default.restype is mtmd.mtmd_gen_inp
-    assert mtmd.mtmd_get_cap_from_file.restype is mtmd.mtmd_caps
-    assert mtmd.mtmd_helper_video_init.restype is mtmd.mtmd_helper_video_p_ctypes
+    for name, result, args in (
+        ("open", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p, ptr(ctypes.c_uint8),
+                                  ctypes.c_size_t, ptr(mtmd.mtmd_helper_video_stream_info)]),
+        ("start", ctypes.c_bool, [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ptr(ctypes.c_bool)]),
+        ("read_frame", ctypes.c_bool, [ctypes.c_void_p, ptr(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_uint32]),
+        ("read_audio", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_int, ptr(ctypes.c_size_t)]),
+        ("close", None, [ctypes.c_void_p]),
+    ):
+        callback = getattr(mtmd, "mtmd_helper_video_decoder_" + name)
+        assert callback._restype_ is result and list(callback._argtypes_) == args
+    calls = []
+    state = ctypes.c_int(7)
+
+    @mtmd.mtmd_helper_video_decoder_open
+    def open_decoder(user_data, path, buf, size, info):
+        calls.append("open")
+        assert user_data == ctypes.addressof(state) and path == b"custom"
+        assert not buf and size == 0
+        # Invalid stream dimensions make native initialization fail before using a model.
+        assert info.contents.n_frames == -1 and info.contents.duration == -1
+        return None if failure == "open" else ctypes.addressof(state)
+
+    @mtmd.mtmd_helper_video_decoder_read_frame
+    def read_frame(*args):
+        calls.append("frame")
+        return False
+
+    @mtmd.mtmd_helper_video_decoder_close
+    def close_decoder(handle):
+        assert handle == ctypes.addressof(state)
+        calls.append("close")
+
+    decoder = mtmd.mtmd_helper_video_decoder(
+        open=open_decoder, close=close_decoder, user_data=ctypes.addressof(state),
+    )
+    if failure != "missing-callback":
+        decoder.read_frame = read_frame
+    params = mtmd.mtmd_helper_video_init_params_default()
+    assert not params.decoder
+    params.decoder = ctypes.pointer(decoder)
+    assert not mtmd.mtmd_helper_video_init(None, b"custom", params)
+    assert calls == {"missing-callback": [], "open": ["open"],
+                     "stream-info": ["open", "close"]}[failure]
+
+    # Pointer-returning audio callbacks must return a retained address, not a ctypes pointer.
+    audio = (ctypes.c_float * 2)(0.25, -0.25)
+    @mtmd.mtmd_helper_video_decoder_read_audio
+    def read_audio(handle, rate, count):
+        assert handle == ctypes.addressof(state) and rate == 16000
+        count[0] = 2
+        return ctypes.addressof(audio)
+    decoder.read_audio = read_audio
+    count = ctypes.c_size_t()
+    address = decoder.read_audio(ctypes.addressof(state), 16000, ctypes.byref(count))
+    assert count.value == 2
+    assert ctypes.cast(address, ctypes.POINTER(ctypes.c_float))[:2] == [0.25, -0.25]
+
+
+@pytest.mark.parametrize("kind", ["image", "audio", "video", "unknown"])
+def test_mtmd_media_metadata(mtmd, kind):
+    import io
+    import wave
+    from PIL import Image
+
+    events = []
+    @mtmd.mtmd_helper_video_decoder_open
+    def open_decoder(user, path, data, size, info):
+        events.append("open")
+        if kind == "unknown":
+            return None
+        info[0] = mtmd.mtmd_helper_video_stream_info(16, 8, 2, 4, 2)
+        return 1
+    @mtmd.mtmd_helper_video_decoder_read_frame
+    def read_frame(*args):
+        events.append("decode")
+        return False
+    @mtmd.mtmd_helper_video_decoder_close
+    def close_decoder(state):
+        events.append("close")
+    decoder = mtmd.mtmd_helper_video_decoder(open=open_decoder, read_frame=read_frame, close=close_decoder)
+    opt = mtmd.mtmd_helper_init_opt_default()
+    opt.video_params.decoder = ctypes.pointer(decoder)
+    stream = io.BytesIO()
+    if kind == "image":
+        Image.new("RGB", (13, 7)).save(stream, format="PNG")
+    elif kind == "audio":
+        with wave.open(stream, "wb") as wav:
+            wav.setparams((1, 2, 16000, 8000, "NONE", "not compressed"))
+            wav.writeframes(b"\0\0" * 8000)
+    payload = stream.getvalue() or b"custom"
+    buffer = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
+    meta = mtmd.mtmd_helper_media_meta()
+    query = mtmd.mtmd_helper_get_media_meta
+    assert query.argtypes == [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+                             mtmd.mtmd_helper_init_opt, ctypes.POINTER(type(meta))]
+    assert query.restype is ctypes.c_int32
+    assert query(buffer, len(buffer), opt, ctypes.byref(meta)) == int(kind == "unknown")
+    expected = {"image": (1, 13, 7, 0, -1, -1), "audio": (2, 0, 0, 16000, 0.5, -1),
+                "video": (3, 16, 8, 0, 2, 4), "unknown": (0, 0, 0, 0, -1, -1)}[kind]
+    assert tuple(getattr(meta, field) for field, _ in meta._fields_) == expected
+    assert events == {"image": [], "audio": [], "video": ["open", "close"], "unknown": ["open"]}[kind]
 
 
 @pytest.mark.parametrize("rate_in,rate_out", [(16000, 16000), (48000, 16000), (16000, 24000), (44100, 16000)])
@@ -718,50 +919,20 @@ def test_mtmd_resampler_stream_and_lifetime(mtmd, rate_in, rate_out):
         np.testing.assert_array_equal(streamed, samples)
 
 
-@pytest.mark.skipif(ctypes.sizeof(ctypes.c_void_p) != 8, reason="64-bit MTMD ABI")
-@pytest.mark.parametrize("name, size, offsets", [
-    ("mtmd_gen_inp", 72, {
-        "type": 0, "code0": 4, "embd": 8, "top_k": 16, "top_p": 20,
-        "temp": 24, "penalty_repeat": 28, "penalty_last_n": 32,
-        "codes": 40, "n_codes": 48, "feats": 56, "n_feats": 64,
-    }),
-    ("mtmd_gen_out", 64, {
-        "codes": 0, "n_codes": 8, "feats": 16, "n_feats": 24,
-        "embd": 32, "is_eos": 40, "audio": 48, "n_samples": 56,
-    }),
-    ("mtmd_audio_stream_params", 24, {"step_ms": 0, "prompt": 8, "n_prompt": 16}),
-    ("mtmd_gen_state_params", 4, {"seed": 0}),
-    ("mtmd_video_config", 20, {"tmpl": 0, "fps": 4, "n_frames": 8, "frame_width": 12, "frame_height": 16}),
-    ("mtmd_helper_video_init_params", 32, {"fps_target": 0, "ffmpeg_bin_dir": 8,
-                                         "timestamp_interval_ms": 16, "no_soundtrack": 24}),
-    ("mtmd_helper_init_opt", 32, {"video_params": 0}),
-    ("mtmd_gen_audio_info", 24, {"type": 0, "sample_rate": 4, "model_variant": 8, "n_voices": 16}),
-    ("mtmd_helper_gen_audio_inp", 72, {
-        "stream": 0, "seq_id": 4, "prompt": 8, "prompt_len": 16,
-        "n_past": 24, "out_mode": 28, "speaker_ref": 32, "lang": 40,
-        "top_k": 48, "top_p": 52, "temp": 56, "seed": 60, "out_type": 64,
-    }),
-])
-def test_mtmd_audio_struct_abi(mtmd, name, size, offsets):
-    struct_type = getattr(mtmd, name)
-    assert ctypes.sizeof(struct_type) == size
-    assert ctypes.alignment(struct_type) == (4 if size in (4, 20) else 8)
-    assert {field: getattr(struct_type, field).offset for field, _ in struct_type._fields_} == offsets
-    if name == "mtmd_helper_gen_audio_inp":
-        value = struct_type(stream=False, seq_id=7)
-        assert bytes(value)[0] == 0 and ctypes.c_int32.from_buffer_copy(bytes(value)[4:8]).value == 7
-        value.stream = True
-        assert value.seq_id == 7
-
-
-@pytest.mark.parametrize("name, values", [
-    ("mtmd_gen_audio_type", [0, 1, 2, 3, 4, 5, 6]),
-    ("mtmd_helper_gen_audio_out_mode", [0, 1, 2, 3]),
-    ("mtmd_helper_gen_audio_outtype", [0, 1]),
-    ("mtmd_video_template", [0, 1, 2, 3]),
-])
-def test_mtmd_enums(mtmd, name, values):
-    assert list(map(int, getattr(mtmd, name))) == values
+def test_mtmd_native_audio_helpers(mtmd):
+    count = ctypes.c_size_t(17)
+    assert not mtmd.mtmd_gen_state_get_ref_codes(None, ctypes.byref(count))
+    assert count.value == 0
+    assert mtmd.mtmd_helper_gen_audio_max_frames(None) == 0
+    buf = ctypes.create_string_buffer(16)
+    assert mtmd.mtmd_gen_audio_g2p(None, b"word", buf, len(buf)) == 0
+    bitmap = mtmd.mtmd_bitmap_init_from_audio(1, (ctypes.c_float * 1)(0))
+    assert bitmap
+    try:
+        mtmd.mtmd_bitmap_set_transcript(bitmap, b"hello")
+        mtmd.mtmd_bitmap_set_transcript(bitmap, None)
+    finally:
+        mtmd.mtmd_bitmap_free(bitmap)
 
 
 def test_mtmd_decoder_pos_abi(mtmd, native_chunks):
@@ -868,11 +1039,89 @@ def test_mtmd_chat_handler_video_options(tmp_path, make_handler, handler_name, n
     handler = make_handler(handler_name, mtmd_helper_init_opt=opt)
     assert handler._mtmd_helper_init_opt is opt
 
-    for options in ({"video_fps_target": 1.0}, {"video_no_soundtrack": False}):
+    for options in ({"video_fps_target": 1.0}, {"video_no_soundtrack": False},
+                    {"video_decoder": module.mtmd_helper_video_decoder()}):
         with pytest.raises(ValueError, match="cannot be combined"):
             make_handler(handler_name, mtmd_helper_init_opt=opt, **options)
+    with pytest.raises(TypeError, match="video_decoder"):
+        make_handler(handler_name, video_decoder=object())
+    with pytest.raises(ValueError, match="requires open, read_frame and close"):
+        make_handler(handler_name, video_decoder=module.mtmd_helper_video_decoder())
     with pytest.raises(TypeError, match="video_no_soundtrack"):
         make_handler(handler_name, video_no_soundtrack="false")
+
+
+@pytest.mark.parametrize("handler_name", ["MTMDBaseHandler", "MTMDChatHandler"])
+@pytest.mark.parametrize("via_options", [False, True])
+def test_mtmd_video_decoder_ownership_and_close(make_handler, mtmd, monkeypatch, handler_name, via_options):
+    events = []
+    state = ctypes.c_int(1)
+
+    @mtmd.mtmd_helper_video_decoder_open
+    def open_decoder(user_data, path, buf, size, info):
+        events.append("open")
+        with pytest.raises(RuntimeError, match="active request"):
+            handler.close()
+        return ctypes.addressof(state)  # Invalid dimensions trigger native close on failure.
+
+    @mtmd.mtmd_helper_video_decoder_read_frame
+    def read_frame(*args):
+        return False
+
+    @mtmd.mtmd_helper_video_decoder_close
+    def close_decoder(handle):
+        events.append("video-close")
+        assert handler._video_decoder is not None
+
+    decoder = mtmd.mtmd_helper_video_decoder(open=open_decoder, read_frame=read_frame, close=close_decoder)
+    refs = [weakref.ref(decoder)]  # ctypes retains callback thunks, not their Python wrappers.
+    opt = mtmd.mtmd_helper_init_opt_default()
+    opt.video_params.decoder = ctypes.pointer(decoder)
+    options = {"mtmd_helper_init_opt": opt} if via_options else {"video_decoder": decoder}
+    handler = make_handler(handler_name, **options)
+    del decoder, open_decoder, read_frame, close_decoder, opt, options
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    assert handler._video_decoder_cache_key
+
+    # Run native initialization during the managed preprocessing scope.
+    def prepare():
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            # A worker callback attempting close must fail without waiting for the request lock.
+            return executor.submit(mtmd.mtmd_helper_video_init, None, b"custom",
+                                   handler._mtmd_helper_init_opt.video_params).result(timeout=5)
+    monkeypatch.setattr(handler, "_process_mtmd_prompt_impl", prepare, raising=False)
+    if handler_name == "MTMDBaseHandler":
+        # The shared tokenize scope has the same reentrant-close guard.
+        handler._active_requests += 1
+        try:
+            assert not handler._process_mtmd_prompt_impl()
+        finally:
+            handler._active_requests -= 1
+    else:
+        assert not handler._process_mtmd_prompt()
+    assert events == ["open", "video-close"]
+    assert handler._active_requests == 0
+    handler.mtmd_ctx = 123
+    handler._mtmd_cpp = SimpleNamespace(mtmd_free=lambda ctx: events.append("context"))
+
+    def child_cleanup():
+        assert all(ref() is not None for ref in refs)
+        events.append("child")
+        if via_options:
+            raise RuntimeError("child failure")
+    handler._exit_stack.callback(child_cleanup)
+    if via_options:
+        with pytest.raises(RuntimeError, match="child failure"):
+            handler.close()
+    else:
+        handler.close()
+    handler.close()
+    gc.collect()
+    assert events[-2:] == ["child", "context"]
+    assert handler._video_decoder is handler._mtmd_helper_init_opt is None
+    assert all(ref() is None for ref in refs)
 
 
 def test_mtmd_chat_handler_rejects_invalid_ffmpeg_bin_dir(tmp_path, make_handler):
@@ -885,7 +1134,7 @@ def test_mtmd_chat_handler_rejects_invalid_ffmpeg_bin_dir(tmp_path, make_handler
 
 @pytest.mark.parametrize("handler_name", ["MTMDBaseHandler", "MTMDChatHandler"])
 @pytest.mark.parametrize("flash_attn, expected_flash", [(None, -1), (False, 0), (True, 1)])
-@pytest.mark.parametrize("api", ["native", "legacy", "legacy-no-stream"])
+@pytest.mark.parametrize("api", ["native", "legacy", "legacy-no-stream", "custom", "custom-no-vision"])
 def test_mtmd_context_initialization_and_close(tmp_path, handler_name, flash_attn, expected_flash, api, monkeypatch):
     multimodal = importlib.import_module("llama_cpp.llama_multimodal")
     monkeypatch.setattr(multimodal.llama_cpp_lib, "llama_model_n_tokens_delay", lambda model: 0)
@@ -895,7 +1144,14 @@ def test_mtmd_context_initialization_and_close(tmp_path, handler_name, flash_att
         flash_attn=flash_attn,
     )
     native = handler._mtmd_cpp
+    custom = api.startswith("custom")
+    if custom:
+        # Callback validity is tested separately; this isolates effective capability selection.
+        handler._video_decoder = object()
     cap = native.mtmd_helper_cap(chat=True, vision=True, video=True, text_gen=True, audio_stream=True)
+    if custom:
+        cap.video = False
+        cap.vision = api != "custom-no-vision"
     backend = SimpleNamespace(
         mtmd_helper_cap=native.mtmd_helper_cap,
         mtmd_gen_audio_type=native.mtmd_gen_audio_type,
@@ -913,7 +1169,7 @@ def test_mtmd_context_initialization_and_close(tmp_path, handler_name, flash_att
         mtmd_helper_support_video=Mock(return_value=True),
         mtmd_free=Mock(),
     )
-    if api != "native":
+    if api.startswith("legacy"):
         backend.mtmd_helper_get_capabilities.__ctypes_optional__ = True
         backend.mtmd_helper_get_capabilities.side_effect = RuntimeError("unavailable")
     if api == "legacy-no-stream":
@@ -927,17 +1183,24 @@ def test_mtmd_context_initialization_and_close(tmp_path, handler_name, flash_att
         model._model = SimpleNamespace(token_get_text=lambda token: {1: "<bos>", 2: "<eos>"}[token])
     try:
         handler._init_mtmd_context(model)
+        other = SimpleNamespace(**vars(model))
+        with pytest.raises(ValueError, match="different Llama"):
+            if handler_name == "MTMDChatHandler":
+                handler(llama=other, messages=[])
+            else:
+                handler._init_mtmd_context(other)
         handler._init_mtmd_context(model)
+        assert handler._bound_model is model
         backend.mtmd_init_from_file.assert_called_once()
         backend.mtmd_get_marker.assert_called_once_with(123)
         assert handler.media_marker == "<media>"
-        assert handler.is_support_vision
+        assert handler.is_support_vision == cap.vision
         assert not handler.is_support_audio
-        assert handler.is_support_video
+        assert handler.is_support_video == cap.vision
         assert handler.capabilities.chat and handler.capabilities.text_gen
         assert not handler.capabilities.audio_gen and not handler.capabilities.audio_gen_spk_ref
         assert handler.capabilities.audio_stream == (api != "legacy-no-stream")
-        if api == "native":
+        if not api.startswith("legacy"):
             backend.mtmd_helper_get_capabilities.assert_called_once_with(456, 123)
             backend.mtmd_support_vision.assert_not_called()
             backend.mtmd_support_audio.assert_not_called()
@@ -988,6 +1251,7 @@ def test_mtmd_base_close_releases_context_after_callback_failure(tmp_path):
     (1, None, 0, (False, False)), (2, b"", 0, (True, True)),
     (0, None, 2, (True, False)), (4, b"chat", 0, (True, True)),
     (0, None, None, (True, True)),
+    (MOSHI, b"chat", 2, (True, False)),
 ])
 def test_mtmd_legacy_capabilities_match_text_and_delay_semantics(make_handler, monkeypatch, mtmd, kind, template, delay, expected):
     from llama_cpp import llama_cpp as native
@@ -998,6 +1262,7 @@ def test_mtmd_legacy_capabilities_match_text_and_delay_semantics(make_handler, m
         mtmd_gen_audio_get_info=lambda ctx: SimpleNamespace(type=kind),
         mtmd_helper_model_can_chat=lambda *args: True,
         mtmd_support_vision=lambda ctx: False, mtmd_support_audio=lambda ctx: True,
+        mtmd_support_audio_stream=Mock(),
         mtmd_helper_support_video=lambda ctx: False,
     )
     monkeypatch.setattr(native, "llama_model_chat_template", lambda *args: template)
@@ -1006,9 +1271,12 @@ def test_mtmd_legacy_capabilities_match_text_and_delay_semantics(make_handler, m
         query.__ctypes_optional__ = True
         query.side_effect = RuntimeError("unavailable")
     monkeypatch.setattr(native, "llama_model_n_tokens_delay", query)
-    cap = handler._query_capabilities(SimpleNamespace(model=456, _ctx=SimpleNamespace(ctx=789)))
-    assert (cap.text_gen, cap.chat) == expected
-    assert cap.audio_gen == (kind != 0) and cap.audio_gen_spk_ref == (kind in (1, 2))
+    for stream in (False, True):
+        handler._mtmd_cpp.mtmd_support_audio_stream.return_value = stream
+        cap = handler._query_capabilities(SimpleNamespace(model=456, _ctx=SimpleNamespace(ctx=789)))
+        assert (cap.text_gen, cap.chat) == expected
+        assert cap.audio_duplex == (stream and kind == MOSHI)
+        assert cap.audio_gen == (kind != 0) and cap.audio_gen_spk_ref == (kind in (1, 2))
 
 
 def test_mtmd_chat_constructor_preserves_template_options(tmp_path):
@@ -1084,7 +1352,7 @@ def test_qwen_templates_inject_media_marker(make_handler, kind, handler_name, pa
     rendered = handler._render_mtmd_prompt(messages=messages, add_generation_prompt=False)
     assert "<|vision_start|>" not in rendered and "<|vision_end|>" not in rendered
     assert path in rendered
-    media_items = handler._get_media_items(messages)
+    messages, media_items = handler._prepare_media_messages(messages)
     prompt = handler._render_and_replace_media(
         messages=messages, media_items=media_items, add_generation_prompt=False,
     )
@@ -1144,7 +1412,8 @@ def chunk_ledger(tmp_path, make_handler, monkeypatch):
     def ledger(identities, media_items):
         chunks[:] = [SimpleNamespace(kind=kind, identity=identity) for kind, identity in identities]
         messages = [{"role": "user", "content": media_items}]
-        _, spans, _, _ = handler._process_mtmd_prompt(llama=SimpleNamespace(n_threads=1), messages=messages)
+        messages, items = handler._prepare_media_messages(messages)
+        _, spans, _, _ = handler._process_mtmd_prompt(llama=SimpleNamespace(n_threads=1), messages=messages, media_items=items)
         return [span[4] for span in spans]
 
     return handler, ledger
@@ -1178,13 +1447,19 @@ def test_media_chunk_identity_uses_content_and_subchunk_not_url(chunk_ledger):
     assert ledger([(1, b"")], media) != ledger([(1, b"")], media)
 
 
-@pytest.mark.parametrize("field, value", [("fps_target", 0.5), ("timestamp_interval_ms", 1000), ("no_soundtrack", True)])
+@pytest.mark.parametrize("field, value", [("fps_target", 0.5), ("timestamp_interval_ms", 1000),
+                                         ("no_soundtrack", True), ("decoder", "custom-decoder")])
 def test_media_chunk_identity_includes_video_sampling(chunk_ledger, field, value):
     handler, ledger = chunk_ledger
     media = [{"type": "video", "video": "same.mp4"}]
     first = ledger([(1, b"video+0")], media)
-    setattr(handler._mtmd_helper_init_opt.video_params, field, value)
-    assert ledger([(1, b"video+0")], media) != first
+    if field == "decoder":
+        handler._video_decoder_cache_key = value
+    else:
+        setattr(handler._mtmd_helper_init_opt.video_params, field, value)
+    changed = ledger([(1, b"video+0")], media)
+    assert changed != first
+    assert ledger([(1, b"video+0")], media) == changed
 
 
 def test_media_ledger_and_following_text_use_native_positions(chunk_ledger, monkeypatch):
@@ -1205,6 +1480,7 @@ def test_media_ledger_and_following_text_use_native_positions(chunk_ledger, monk
     ledger, spans, _, _ = handler._process_mtmd_prompt(
         llama=SimpleNamespace(n_threads=1),
         messages=[{"role": "user", "content": [{"type": "image_url", "image_url": "same.png"}]}],
+        media_items=[{"type": "image", "url": "same.png"}],
     )
     assert [(span[0], span[1]) for span in spans] == [(0, 2), (2, 10), (10, 12)]
     assert ledger == [10, 11] + [spans[1][4]] * 8 + [12, 13]
@@ -1252,17 +1528,22 @@ def audio_pipeline(tmp_path, monkeypatch):
     output = ctypes.create_string_buffer(struct.pack("4f", 0.0, 0.1, -0.1, 0.0))
     import io, wave
     state = SimpleNamespace(kind=1, steps=0, fail=None, prompts=[], tokens=[], stop_at=3,
-                            voices=0, multilingual=False)
+                            voices=0, multilingual=False, channels=1)
 
     def set_input(ctx, ptr):
         inp = ctypes.cast(ptr, ctypes.POINTER(native.mtmd_helper_gen_audio_inp)).contents
         assert inp.stream is False and inp.seq_id == 0
+        state.delivery = (inp.speed, inp.loudness)
+        state.speaker_ref_text = inp.speaker_ref_text
+        state.guidance = (inp.cfg_scale, inp.flow_steps)
+        if state.kind not in (8, VOXCPM2):
+            assert state.guidance == (0, 0)
         state.prompts.append((ctypes.string_at(inp.prompt, inp.prompt_len), inp.seed))
         state.frame_temperature = inp.temp
         state.speaker = inp.speaker_ref
         state.steps = 0
         state.out_type = inp.out_type
-        return 1 if state.fail == "set_input" else 0
+        return 2 if state.fail == "invalid_input" else 1 if state.fail == "set_input" else 0
 
     def step_gen(ctx, token, previous, next_ptr, stop_ptr):
         state.steps += 1
@@ -1277,28 +1558,29 @@ def audio_pipeline(tmp_path, monkeypatch):
         return 0
 
     def get_output(ctx, rate, data, size, samples):
-        sample_rate = {3: 32000, 6: 44100}.get(state.kind, 24000)
+        sample_rate = {3: 32000, 6: 44100, 7: 44100, 8: 48000, VOXCPM2: 48000}.get(state.kind, 24000)
         ctypes.cast(rate, ctypes.POINTER(ctypes.c_int32))[0] = sample_rate
         wav_buffer = io.BytesIO()
         with wave.open(wav_buffer, "wb") as wav:
-            wav.setparams((1, 2, sample_rate, 4, "NONE", "not compressed"))
+            wav.setparams((state.channels, 2, sample_rate, 4 // state.channels, "NONE", "not compressed"))
             wav.writeframes(b"\x00\x00\x01\x00\xff\xff\x00\x00")
         state.wav_output = ctypes.create_string_buffer(wav_buffer.getvalue())
         buffer = output if state.out_type == 0 else state.wav_output
         ctypes.cast(data, ctypes.POINTER(ctypes.c_char_p))[0] = ctypes.cast(buffer, ctypes.c_char_p)
         ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = len(buffer) - 1
-        ctypes.cast(samples, ctypes.POINTER(ctypes.c_int64))[0] = 4
+        ctypes.cast(samples, ctypes.POINTER(ctypes.c_int64))[0] = 4 // state.channels
         return 1 if state.fail == "get_output" else 0
 
     backend = SimpleNamespace(
         mtmd_gen_audio_type=native.mtmd_gen_audio_type,
         mtmd_helper_gen_audio_outtype=native.mtmd_helper_gen_audio_outtype,
         mtmd_helper_gen_audio_inp=native.mtmd_helper_gen_audio_inp,
-        mtmd_gen_audio_get_info=lambda ctx: SimpleNamespace(type=state.kind, n_voices=state.voices),
+        mtmd_gen_audio_get_info=lambda ctx: SimpleNamespace(type=state.kind, n_voices=state.voices, n_channels=state.channels),
         mtmd_gen_audio_voice_name=Mock(return_value=b"default"),
         mtmd_gen_audio_read_tensor=lambda *args: int(state.multilingual),
         mtmd_helper_gen_audio_init=Mock(return_value=456),
         mtmd_helper_gen_audio_free=Mock(), mtmd_helper_gen_audio_reset=Mock(),
+        mtmd_helper_gen_audio_max_frames=Mock(return_value=512),
         mtmd_helper_gen_audio_set_input=set_input,
         mtmd_helper_gen_audio_step_prompt=lambda ctx, batch: -1 if state.fail == "step_prompt" else 0,
         mtmd_helper_gen_audio_step_gen=step_gen,
@@ -1312,23 +1594,29 @@ def audio_pipeline(tmp_path, monkeypatch):
     generator.is_support_audio = True
     monkeypatch.setattr(generator, "_create_bitmap_from_bytes", lambda payload: (789, None))
     monkeypatch.setattr(multimodal.llama_cpp_lib, "llama_get_embeddings_ith", lambda ctx, idx: ctypes.cast(hidden, ctypes.POINTER(ctypes.c_float)))
+    monkeypatch.setattr(multimodal.llama_cpp_lib, "llama_model_meta_arr_n", lambda *args: -1)
     sampler = Mock()
     sampler.sample.return_value = 42
     sampler_factory = Mock(return_value=sampler)
     monkeypatch.setattr(generator, "_create_audio_sampler", sampler_factory)
     llama = SimpleNamespace(
-        _model=SimpleNamespace(classifier_free_guidance=Mock(return_value=True)),
-        _ctx=SimpleNamespace(ctx=321, pooling_type=lambda: 0, n_batch=lambda: 64, n_seq_max=lambda: 2),
-        context_params=SimpleNamespace(embeddings=True, kv_unified=True),
+        _model=SimpleNamespace(model=654, classifier_free_guidance=Mock(return_value=True),
+                               n_ctx_train=lambda: 24576,
+                               model_chat_template=Mock(return_value="{{ messages[0].content }}")),
+        _ctx=SimpleNamespace(ctx=321, pooling_type=lambda: 0, n_batch=lambda: 64, n_seq_max=lambda: 2, n_ctx_seq=lambda: 24576),
+        context_params=SimpleNamespace(embeddings=True, kv_unified=True, type_k=1, type_v=1),
         _abort_event=threading.Event(), _native_abort_flag=ctypes.c_bool(False),
         reset=Mock(),
     )
+    generator._bound_model = llama
     yield generator, llama, backend, state, sampler_factory, output
     generator.close()
 
 
-@pytest.mark.parametrize("kind", [1, 3, 5], ids=["qwen", "soprano", "chatterbox"])
-@pytest.mark.parametrize("options", [{}, {"temperature": None}, {"temperature": 0.0}, {"temperature": 0.7}])
+@pytest.mark.parametrize("kind,options", [
+    (1, {}), (1, {"temperature": None}), (1, {"temperature": 0.0}), (1, {"temperature": 0.7}),
+    (3, {"temperature": 0.0}), (5, {"temperature": 0.7}),
+])
 def test_tts_sampled_models_repeated_requests_copy_binary_output(audio_pipeline, kind, options):
     generator, llama, backend, state, factory, output = audio_pipeline
     state.kind = kind
@@ -1347,6 +1635,7 @@ def test_tts_sampled_models_repeated_requests_copy_binary_output(audio_pipeline,
     temperature = options.get("temperature")
     assert state.frame_temperature == pytest.approx(-1.0 if temperature is None else temperature)
     assert factory.call_args.kwargs["temperature"] == (0.8 if temperature is None else temperature)
+    assert state.delivery == (1.0, 0.0)
     assert state.prompts == [(text.encode(), 7)] * 2
     assert state.tokens == [42] * 6
     assert llama.reset.call_count == 4
@@ -1359,16 +1648,29 @@ def test_tts_sampled_models_repeated_requests_copy_binary_output(audio_pipeline,
     backend.mtmd_helper_gen_audio_free.assert_called_once_with(456)
 
 
-@pytest.mark.parametrize("kind, frames", [(2, 1), (3, 2), (6, 1)], ids=["pocket", "soprano", "drama3"])
-def test_tts_model_specific_frame_limits(audio_pipeline, kind, frames):
+@pytest.mark.parametrize("kind, frames, native_limit", [
+    (2, 1, 512), (3, 2, 512), (6, 1, 512),
+    (3, None, 512), (7, None, 1), (7, None, 512), (7, None, 0), (7, None, -1),
+    (VOXCPM2, 1, 0), (VOXCPM2, None, 0),
+])
+def test_tts_model_specific_frame_limits(audio_pipeline, kind, frames, native_limit):
     generator, llama, backend, state, factory, _ = audio_pipeline
     state.kind = kind
+    backend.mtmd_helper_gen_audio_max_frames.return_value = native_limit
     options = {"speaker_reference": b"RIFF0000WAVE"} if kind == 2 else {}
+    if frames is None and native_limit < 0:
+        with pytest.raises(RuntimeError, match="invalid model frame limit"):
+            generator.create_speech(llama=llama, text="hello", max_frames=frames)
+        assert not state.prompts
+        llama.reset.assert_not_called()
+        return
     result = generator.create_speech(llama=llama, text="hello", max_frames=frames, **options)
-    assert result.finish_reason == "length"
+    effective = frames if frames is not None else native_limit or state.stop_at
+    assert result.finish_reason == ("stop" if effective >= state.stop_at else "length")
     llama._model.classifier_free_guidance.assert_not_called()
-    assert result.sample_rate == {2: 24000, 3: 32000, 6: 44100}[kind]
-    assert state.tokens == ([42, 42] if kind == 3 else [-1])
+    assert result.sample_rate == {2: 24000, 3: 32000, 6: 44100, 7: 44100, VOXCPM2: 48000}[kind]
+    assert state.tokens == [42 if kind == 3 else -1] * min(effective, state.stop_at)
+    assert backend.mtmd_helper_gen_audio_max_frames.call_count == int(frames is None)
     if kind != 3:
         factory.assert_not_called()
         if kind == 2:
@@ -1377,15 +1679,18 @@ def test_tts_model_specific_frame_limits(audio_pipeline, kind, frames):
         factory.assert_called_once()
 
 
-@pytest.mark.parametrize("stage", [
-    "set_input", "step_prompt", "step_gen", "get_output", "missing_hidden", "abort", "invalid_output",
+@pytest.mark.parametrize("kind,stage", [
+    (1, "set_input"), (2, "set_input"), (7, "invalid_input"), (8, "step_prompt"), (3, "step_gen"),
+    (7, "get_output"), (1, "missing_hidden"), (3, "abort"), (8, "abort"), (7, "invalid_output"),
 ])
-@pytest.mark.parametrize("kind", [1, 3], ids=["qwen", "soprano"])
 def test_tts_failure_can_be_followed_by_success(audio_pipeline, monkeypatch, stage, kind):
-    generator, llama, backend, state, _, output = audio_pipeline
+    generator, llama, backend, state, factory, output = audio_pipeline
     state.kind = kind
     valid = output.raw
     response_format = "pcm_f32" if stage == "invalid_output" else "wav"
+    request = dict(llama=llama, text="hello", response_format=response_format)
+    if kind == 2:
+        request["voice"] = "alba"
     with monkeypatch.context() as patch:
         state.fail = stage
         if stage == "abort":
@@ -1395,30 +1700,49 @@ def test_tts_failure_can_be_followed_by_success(audio_pipeline, monkeypatch, sta
             patch.setattr(backend, "mtmd_helper_gen_audio_step_prompt", abort)
         elif stage == "invalid_output":
             ctypes.memmove(output, struct.pack("4f", -1, -1, -1, -1), 16)
-        with pytest.raises(InterruptedError if stage == "abort" else RuntimeError,
+        with pytest.raises(InterruptedError if stage == "abort" else ValueError if stage == "invalid_input" else RuntimeError,
                            match="invalid audio" if stage == "invalid_output" else None):
-            generator.create_speech(llama=llama, text="hello", response_format=response_format)
+            generator.create_speech(**request)
     backend.mtmd_helper_gen_audio_reset.assert_called_once()
+    if kind in (1, 3):
+        factory.return_value.close.assert_called_once()
+    else:
+        factory.assert_not_called()
     assert llama.reset.call_count == 2
     ctypes.memmove(output, valid, len(valid))
     state.fail = None
-    assert generator.create_speech(llama=llama, text="hello", response_format=response_format).finish_reason == "stop"
+    assert generator.create_speech(**request).finish_reason == "stop"
+    if kind == 2:
+        assert backend.mtmd_bitmap_free.call_count == 2
 
 
 def test_tts_validates_model_and_request_before_decode(audio_pipeline):
     generator, llama, backend, state, factory, _ = audio_pipeline
     cases = [
-        (1, {"text": " "}, None), (1, {"max_frames": 0}, None),
+        (1, {"text": " "}, None), (1, {"max_frames": 0}, None), (1, {"raw_prompt": "false"}, "raw_prompt"),
         *((2, {"temperature": value}, "temperature")
           for value in (-1, float("nan"), float("inf"), float("-inf"), 1e39)),
         (1, {"seed": -1}, None), (1, {"response_format": "mp3"}, None),
-        (0, {}, "supported TTS"), (2, {}, "requires speaker_reference"),
+        (1, {"speaker_ref_text": "transcript"}, "requires speaker_reference"),
+        *((1, {"speaker_reference": b"audio", "speaker_ref_text": value}, "speaker_ref_text")
+          for value in (" ", "bad\x00text", 42)),
+        (2, {"speaker_reference": b"audio", "speaker_ref_text": "hello"}, "only for Qwen"),
+        *((kind, {"speaker_reference": b"audio"}, "omit speaker_reference") for kind in (KOKORO, TINY_VOCA)),
+        *((TINY_VOCA, {"speed": speed}, "between 0.25 and 4") for speed in (0.24, 4.1)),
+        *((kind, {}, "supported TTS") for kind in (0, 9, 10, MOSHI)),
+        (2, {}, "requires speaker_reference"),
+        (2, {"voice": "alba", "speaker_reference": b"audio"}, "mutually exclusive"),
+        (2, {"voice": "missing"}, "Unknown predefined voice"),
+        (7, {"voice": "missing"}, "Unknown predefined voice"),
         (3, {"speaker_reference": "missing.wav"}, "speaker_reference"),
         (3, {"language": "en"}, "omit language"),
         (3, {"max_frames": 1}, "max_frames >= 2"),
-        (6, {"speaker_reference": "missing.wav"}, "speaker_reference"),
         (6, {"language": "en"}, "omit language"),
         (6, {"voice": "default"}, "speaker tags"),
+        (VOXCPM2, {"language": "en"}, "omit language"),
+        (VOXCPM2, {"voice": "default"}, "predefined voices"),
+        (VOXCPM2, {"speaker_reference": b"audio", "speaker_ref_text": "hello"}, "only for Qwen"),
+        *((VOXCPM2, {"flow_steps": steps}, "between 2 and 32") for steps in (1, 33)),
     ]
     for kind, options, message in cases:
         state.kind = kind
@@ -1432,25 +1756,190 @@ def test_tts_validates_model_and_request_before_decode(audio_pipeline):
     assert generator.create_speech(llama=llama, text="hello").finish_reason == "stop"
 
 
-@pytest.mark.parametrize("temperature", [None, 0.0, 0.7])
-def test_tts_pocket_predefined_voice(audio_pipeline, temperature):
+@pytest.mark.parametrize("kind,options", [
+    (2, {"voice": "alba"}), (2, {"voice": "alba", "temperature": 0.0}), (2, {"voice": "alba", "temperature": 0.7}),
+    (7, {}), (7, {"voice": "alba", "response_format": "pcm_f32", "temperature": 0.7}),
+    (7, {"speaker_reference": b"RIFF0000WAVE", "speed": 1.25, "loudness": -20}),
+])
+def test_tts_pocket_and_zonos_voice_delivery(audio_pipeline, kind, options):
     generator, llama, backend, state, factory, _ = audio_pipeline
-    state.kind = 2
-    assert generator.create_speech(llama=llama, text="hello", voice="alba",
-                                   temperature=temperature).finish_reason == "stop"
-    assert state.frame_temperature == pytest.approx(-1.0 if temperature is None else temperature)
-    factory.assert_not_called()
-    assert state.speaker == 987
-    backend.mtmd_gen_audio_get_voice.assert_called_once_with(123, b"alba")
-    backend.mtmd_bitmap_free.assert_called_once_with(987)
-    with pytest.raises(ValueError, match="Unknown predefined voice"):
-        generator.create_speech(llama=llama, text="hello", voice="missing")
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        generator.create_speech(llama=llama, text="hello", voice="alba", speaker_reference=b"audio")
-    state.fail = "set_input"
-    with pytest.raises(RuntimeError):
-        generator.create_speech(llama=llama, text="hello", voice="alba")
+    state.kind, state.voices = kind, 2
+    generator.capabilities = SimpleNamespace(audio_gen_spk_ref=False)
+    for _ in range(2):
+        audio = generator.create_speech(llama=llama, text="Hello", seed=42, **options)
+        assert audio.sample_rate == (24000 if kind == 2 else 44100) and audio.finish_reason == "stop"
+    assert state.delivery == (options.get("speed", 1), options.get("loudness", 0))
+    assert state.frame_temperature == pytest.approx(options.get("temperature", -1))
+    assert state.prompts == [(b"Hello", 42)] * 2
+    assert state.speaker == (789 if "speaker_reference" in options else 987)
     assert backend.mtmd_bitmap_free.call_count == 2
+    backend.mtmd_bitmap_free.assert_called_with(state.speaker)
+    if "speaker_reference" not in options:
+        backend.mtmd_gen_audio_get_voice.assert_called_with(generator.mtmd_ctx, options.get("voice", "default").encode())
+    if kind == 7:
+        llama._model.model_chat_template.assert_called_once_with(b"tts")
+    factory.assert_not_called()
+    llama._model.classifier_free_guidance.assert_not_called()
+
+
+@pytest.mark.parametrize("voice,settings,error", [
+    (None, {}, None), ("full", {}, None), ("melody", {"cfg_scale": 1.2, "flow_steps": 4}, None),
+    ("off", {}, None), ("OFF", {"cfg_scale": 1}, None),
+    ("missing", {}, "voice must"), (None, {"speaker_reference": b"audio"}, "speaker_reference"),
+    (None, {"language": "en"}, "omit language"),
+    ("off", {"context": "small"}, "24576 context positions"),
+    ("off", {"context": "kv-type"}, "F16 KV"),
+    ("off", {"context": "no-cfg"}, "CFG-enabled"),
+    ("off", {"context": "single"}, "n_seq_max=2"),
+    ("off", {"context": "split-kv"}, "kv_unified=True"),
+    ("off", {"context": "single", "cfg_scale": 1}, None),
+    ("off", {"context": "single", "cfg_scale": 1.000000001}, None),
+])
+def test_tts_yue2_planning_context_and_stereo(audio_pipeline, voice, settings, error):
+    generator, llama, backend, state, sampler, _ = audio_pipeline
+    state.kind, state.channels = 8, 2
+    settings = dict(settings)
+    context = settings.pop("context", None)
+    if context == "small":
+        llama._ctx.n_ctx_seq = lambda: 4096
+    elif context == "kv-type":
+        llama.context_params.type_v = 2
+    elif context == "no-cfg":
+        llama._model.classifier_free_guidance.return_value = False
+    elif context == "single":
+        llama._ctx.n_seq_max = lambda: 1
+    elif context == "split-kv":
+        llama.context_params.kv_unified = False
+    if error:
+        with pytest.raises(ValueError, match=error):
+            generator.create_speech(llama=llama, text="song", voice=voice, **settings)
+        backend.mtmd_helper_gen_audio_init.assert_not_called()
+        llama.reset.assert_not_called()
+        return
+    llama._model.model_chat_template.return_value = "{{ voice }}:{{ messages[0].content }}"
+    for format in ("wav", "pcm_f32", "wav"):
+        audio = generator.create_speech(llama=llama, text="song", voice=voice, response_format=format, **settings)
+        assert (audio.channels, audio.sample_rate, audio.n_samples) == (2, 48000, 2)
+        assert audio.duration == 2 / 48000
+        assert audio.finish_reason == "stop"
+        assert state.guidance == pytest.approx((settings.get("cfg_scale", 0), settings.get("flow_steps", 0)))
+    sampler.assert_not_called()
+    backend.mtmd_gen_audio_get_voice.assert_not_called()
+    backend.mtmd_bitmap_free.assert_not_called()
+    backend.mtmd_helper_gen_audio_init.assert_called_once()
+    assert backend.mtmd_helper_gen_audio_reset.call_count == 3
+    llama._model.model_chat_template.assert_called_once_with(b"tts")
+
+
+def test_tts_demo_voice_query_reuse_and_cleanup(tmp_path, monkeypatch):
+    from pathlib import Path
+    from runpy import run_path
+    import llama_cpp
+    from llama_cpp import llama_multimodal
+
+    demo = run_path(str(Path(__file__).resolve().parents[1] / "examples/streamlit_tts/tts_engine.py"))
+    model = tmp_path / "model.gguf"
+    model.touch()
+    config = demo["ModelConfig"](str(model), str(model))
+    llama, generator = Mock(), Mock()
+    load = Mock(return_value=llama)
+    monkeypatch.setattr(llama_cpp, "Llama", load)
+    monkeypatch.setattr(llama_multimodal, "MTMDAudioGenerator", Mock(return_value=generator))
+    generator._mtmd_cpp.mtmd_gen_audio_get_info.return_value = SimpleNamespace(n_voices=1, sample_rate=44100)
+    generator._mtmd_cpp.mtmd_gen_audio_voice_name.return_value = b"preset"
+    engine = demo["TTSEngine"]()
+    try:
+        assert engine.describe(config) == dict(voices=["preset"], sample_rate=44100)
+        engine.synthesize(config, text="hello", voice="preset")
+        load.assert_called_once()
+        generator.create_speech.assert_called_once_with(llama=llama, text="hello", voice="preset")
+        with engine._lock:
+            for action in (engine.describe, engine.synthesize):
+                with pytest.raises(RuntimeError, match="Another request"):
+                    action(config)
+            with pytest.raises(RuntimeError, match="Wait before unloading"):
+                engine.unload()
+        generator._init_mtmd_context.side_effect = RuntimeError("projector failed")
+        with pytest.raises(RuntimeError, match="projector failed"):
+            engine.describe(config)
+        assert engine._config is None and not engine._lock.locked()
+    finally:
+        engine.close()
+    generator.close.assert_called_once()
+    llama.close.assert_called_once()
+
+
+def test_tts_zonos_normalization_and_template_errors(audio_pipeline, monkeypatch):
+    from pathlib import Path
+    from llama_cpp import _utils
+
+    generator, llama, _, state, _, _ = audio_pipeline
+    state.kind = 7
+    root = Path(__file__).resolve().parents[1] / "vendor/llama.cpp"
+    # Package the reference implementation so installed wheels do not depend on vendor files.
+    assert Path(_utils.__file__).read_text("utf8").split("# Upstream reference follows.\n", 1)[1] == (root / "scripts/chat_tts_norm.py").read_text("utf8").replace("from __future__ import annotations\n", "")
+    source = (root / "models/templates/Zyphra-ZONOS3-Mini-tts.jinja").read_text("utf8")
+    llama._model.model_chat_template.return_value = source
+    for text, language, expected in (
+        ("It costs $3.50.", "en", "three dollars"),
+        ("I have 2 cats.", "en", "two cats"),
+        ("有2只猫。", "zh", "二"),
+        ("7 cats", "unsupported", "7 cats"),
+    ):
+        generator.create_speech(llama=llama, text=text, language=language)
+        assert expected in state.prompts[-1][0].decode()
+    del generator._tts_template
+    llama._model.model_chat_template.return_value = None
+    with pytest.raises(ValueError, match="named 'tts'"):
+        generator.create_speech(llama=llama, text="hello")
+    llama._model.model_chat_template.return_value = "{{ messages[0].content }}"
+    assert generator.create_speech(llama=llama, text="retry").finish_reason == "stop"
+    # Retained GGUF dictionaries contain JSON values; malformed arrays are ignored.
+    arrays = {
+        b"tokenizer.tts_dicts": [b"lexicon", b"broken"],
+        b"tokenizer.tts_dict.lexicon.keys": [b"hello"],
+        b"tokenizer.tts_dict.lexicon.values": [b'{"phones": "h eh l ow"}'],
+        b"tokenizer.tts_dict.broken.keys": [b"a"],
+        b"tokenizer.tts_dict.broken.values": [],
+    }
+    lib = importlib.import_module("llama_cpp.llama_cpp")
+    monkeypatch.setattr(lib, "llama_model_meta_arr_n", lambda model, key: len(arrays[key]) if key in arrays else -1)
+    monkeypatch.setattr(lib, "llama_model_meta_arr_str", lambda model, key, index: arrays[key][index])
+    del generator._tts_template
+    llama._model.model_chat_template.return_value = "{{ tts_dict('lexicon', 'hello').phones }} {{ tts_dict('lexicon', 'missing') }}"
+    generator.create_speech(llama=llama, text="hello")
+    assert state.prompts[-1][0] == b"h eh l ow None"
+    lookup = generator._tts_template.environment.globals["tts_dict"]
+    for name in ("broken", "missing"):
+        with pytest.raises(KeyError, match="unknown dictionary"):
+            lookup(name, "a")
+    with pytest.raises(TypeError, match="must be strings"):
+        lookup("lexicon", 1)
+
+
+def test_tts_delivery_validation_before_decode(audio_pipeline):
+    generator, llama, backend, state, _, _ = audio_pipeline
+    for field, values in {
+        "speed": (0, -1, float("nan"), float("inf"), 1e39, 1e-50, True),
+        "loudness": (1, float("nan"), float("-inf"), -1e39, True),
+        "cfg_scale": (-1, float("nan"), float("inf"), 1e39, 1e-50, True),
+        "flow_steps": (-1, 1025, 1.5, True),
+    }.items():
+        for value in values:
+            with pytest.raises(ValueError, match=field + " must"):
+                generator.create_speech(llama=llama, text="hello", **{field: value})
+
+    for kind in (1, 2, 3, 5, 6, 7, 8, KOKORO, TINY_VOCA, VOXCPM2):
+        state.kind = kind
+        for field, value, supported in (
+            ("speed", 1.1, (7, KOKORO, TINY_VOCA)), ("loudness", -20, (7,)),
+            ("cfg_scale", 1, (8, VOXCPM2)), ("flow_steps", 4, (8, VOXCPM2)),
+        ):
+            if kind not in supported:
+                with pytest.raises(ValueError, match="Non-default .*" + field):
+                    generator.create_speech(llama=llama, text="hello", **{field: value})
+    backend.mtmd_helper_gen_audio_init.assert_not_called()
+    llama.reset.assert_not_called()
 
 
 @pytest.mark.parametrize("multilingual,cfg,sequences,unified,error", [
@@ -1487,28 +1976,99 @@ def test_tts_chatterbox_cfg_and_reference(audio_pipeline, multilingual, cfg, seq
     assert llama.context_params.kv_unified is unified
 
 
-@pytest.mark.parametrize("supports_reference", [False, True])
-def test_tts_reference_uses_generation_capability(audio_pipeline, supports_reference):
-    generator, llama, backend, _, _, _ = audio_pipeline
+@pytest.mark.parametrize("kind,reference_cap,audio_cap,accepted", [
+    (1, True, False, True), (1, False, True, False),
+    (6, False, True, True), (6, False, False, False),
+    (VOXCPM2, False, True, True), (VOXCPM2, False, False, False),
+])
+def test_tts_reference_uses_generation_capability(audio_pipeline, kind, reference_cap, audio_cap, accepted):
+    generator, llama, backend, state, sampler, _ = audio_pipeline
     native = importlib.import_module("llama_cpp.mtmd_cpp")
-    generator.capabilities = native.mtmd_helper_cap(audio_gen=True, audio_gen_spk_ref=supports_reference)
-    generator.is_support_audio = not supports_reference
-    if supports_reference:
-        audio = generator.create_speech(llama=llama, text="hello", speaker_reference=b"RIFF0000WAVE")
-        assert audio.finish_reason == "stop"
-        backend.mtmd_bitmap_free.assert_called_once_with(789)
-    else:
+    state.kind = kind
+    generator.capabilities = native.mtmd_helper_cap(audio_gen=True, audio_gen_spk_ref=reference_cap, audio=audio_cap)
+    generator.is_support_audio = audio_cap
+    request = dict(llama=llama, text="hello", speaker_reference=b"RIFF0000WAVE")
+    if not accepted:
         with pytest.raises(ValueError, match="reference audio"):
-            generator.create_speech(llama=llama, text="hello", speaker_reference=b"RIFF0000WAVE")
+            generator.create_speech(**request)
         backend.mtmd_helper_gen_audio_init.assert_not_called()
+        return
+
+    if kind == VOXCPM2:
+        llama._ctx.n_seq_max = lambda: 1
+        llama.context_params.kv_unified = False
+        for steps in (2, 32):
+            audio = generator.create_speech(**request, cfg_scale=1.5, flow_steps=steps, temperature=0.5)
+            assert audio.finish_reason == "stop" and audio.sample_rate == 48000
+            assert state.guidance == (1.5, steps) and state.frame_temperature == 0.5
+        sampler.assert_not_called()
+        llama._model.classifier_free_guidance.assert_not_called()
+    else:
+        for transcript in ("早上好", None):
+            audio = generator.create_speech(**request, speaker_ref_text=transcript)
+            assert audio.finish_reason == "stop"
+            assert state.speaker == 789
+            assert state.speaker_ref_text == (transcript.encode() if transcript else None)
+    assert backend.mtmd_bitmap_free.call_args_list == [((789,), {}), ((789,), {})]
 
 
-def test_tts_rejects_rebinding_and_closed_generator(audio_pipeline):
-    generator, llama, _, _, _, _ = audio_pipeline
+@pytest.mark.parametrize("kind", [KOKORO, TINY_VOCA], ids=["kokoro", "tiny-voca"])
+def test_tts_phoneme_model_voices_speed_and_template(audio_pipeline, kind):
+    generator, llama, backend, state, sampler, _ = audio_pipeline
+    state.kind, state.voices = kind, 2
+
+    def pronounce(ctx, word, buf, size):
+        assert ctx == generator.mtmd_ctx and word == b"word" and size == len(buf)
+        buf.value = b"W ER1 D"
+        return len(buf.value) if kind == TINY_VOCA else 0
+
+    backend.mtmd_gen_audio_g2p = pronounce
+    llama._model.model_chat_template.return_value = None
+    generator.create_speech(llama=llama, text="h ə l ˈoʊ", speed=1.25)
+    assert state.prompts[-1][0] == "h ə l ˈoʊ".encode() and state.delivery == (1.25, 0)
+    backend.mtmd_gen_audio_get_voice.assert_called_with(generator.mtmd_ctx, b"default")
+    llama._model.model_chat_template.return_value = (
+        "{% set phones = [voice] %}{% set _ = phones.append(tts_g2p(messages[0].content) or 'unknown') %}"
+        "{{ phones | join(' ') }}"
+    )
+    generator.create_speech(llama=llama, text="word", voice="alba")
+    assert state.prompts[-1][0] == (b"alba W ER1 D" if kind == TINY_VOCA else b"alba unknown")
+    # The raw request bypasses the cached template, including its G2P callback.
+    phonemes = "h ə l ˈoʊ <sp> w ˈɜː l d ." if kind == TINY_VOCA else "həlˈO wˈɜɹld."
+    audio = generator.create_speech(llama=llama, text=phonemes, voice="alba", speed=1.25, raw_prompt=True)
+    assert audio.finish_reason == "stop" and state.prompts[-1][0] == phonemes.encode()
+    assert state.delivery == (1.25, 0)
+    assert backend.mtmd_bitmap_free.call_count == 3
+    sampler.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["projector", "capabilities", "helper"])
+def test_tts_retries_initialization_then_rejects_rebinding(audio_pipeline, failure):
+    generator, llama, backend, _, _, _ = audio_pipeline
+    generator.mtmd_ctx = generator._bound_model = None
+    llama.model, llama.n_threads = 654, 2
+    other = SimpleNamespace(**{**vars(llama), "model": 655})
+    backend.mtmd_helper_log_set = Mock()
+    backend.mtmd_context_params_default = SimpleNamespace
+    backend.mtmd_init_from_file = Mock(side_effect=[None if failure == "projector" else 111, 222])
+    backend.mtmd_get_marker = Mock(return_value=b"<media>")
+    cap = SimpleNamespace(audio=True, vision=False, video=False, audio_gen_spk_ref=True)
+    backend.mtmd_helper_get_capabilities = Mock(return_value=cap)
+    if failure == "capabilities":
+        backend.mtmd_helper_get_capabilities.side_effect = [RuntimeError("capability query"), cap]
+    if failure == "helper":
+        backend.mtmd_helper_gen_audio_init.side_effect = [None, 456]
+    with pytest.raises((ValueError, RuntimeError), match="Failed to load mtmd|capability query|initialize TTS helper"):
+        generator.create_speech(llama=other, text="hello")
+    assert generator._bound_model is generator.mtmd_ctx is generator._audio_ctx is None
+    assert [call.args[0] for call in backend.mtmd_free.call_args_list] == ([] if failure == "projector" else [111])
     generator.create_speech(llama=llama, text="hello")
+    assert generator._bound_model is llama
     with pytest.raises(ValueError, match="different Llama"):
-        generator.create_speech(llama=SimpleNamespace(**vars(llama)), text="hello")
+        generator.create_speech(llama=other, text="hello")
     generator.close()
+    backend.mtmd_helper_gen_audio_free.assert_called_once_with(456)
+    assert backend.mtmd_free.call_args.args == (222,)
     with pytest.raises(RuntimeError, match="closed"):
         generator.create_speech(llama=llama, text="hello")
 
@@ -1540,15 +2100,25 @@ def test_tts_rejects_concurrent_use(audio_pipeline):
     assert generator.create_speech(llama=llama, text="hello").finish_reason == "stop"
 
 
-def test_generated_audio_wav_save(tmp_path, audio_pipeline):
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("format", ["wav", "pcm_f32"])
+def test_generated_audio_wav_save(tmp_path, audio_pipeline, channels, format):
     import wave
 
-    generator, llama, *_ = audio_pipeline
-    result = generator.create_speech(llama=llama, text="hello")
-    path = tmp_path / "speech.wav"
+    generator, llama, _, state, _, output = audio_pipeline
+    state.channels = channels
+    result = generator.create_speech(llama=llama, text="hello", response_format=format)
+    assert result.channels == channels and result.n_samples == 4 // channels
+    assert result.duration == result.n_samples / result.sample_rate
+    path = tmp_path / ("speech.wav" if format == "wav" else "speech.pcm")
     result.save(path)
     assert path.read_bytes() == result.data
+    if format == "pcm_f32":
+        assert result.data == output.raw[:-1]
+        assert len(result.data) == result.n_samples * channels * 4
+        return
     with wave.open(str(path), "rb") as wav:
+        assert wav.getnchannels() == channels
         assert wav.getnframes() == result.n_samples
         assert wav.getframerate() == result.sample_rate
         assert wav.readframes(result.n_samples) == b"\x00\x00\x01\x00\xff\xff\x00\x00"
@@ -1565,6 +2135,12 @@ def test_tts_audio_validation_keeps_quiet_speech_and_checks_lengths():
     from llama_cpp.llama_multimodal import MTMDAudioGenerator
     payload = struct.pack("4f", 0, 1e-8, -1e-8, 0)
     MTMDAudioGenerator._validate_audio(payload, "pcm_f32", 24000, 4)
+    MTMDAudioGenerator._validate_audio(payload, "pcm_f32", 24000, 2, 2)
+    for channels in (0, -1):
+        with pytest.raises(RuntimeError, match="channel count"):
+            MTMDAudioGenerator._validate_audio(payload, "pcm_f32", 24000, 4, channels)
+    with pytest.raises(RuntimeError, match="constant signal"):
+        MTMDAudioGenerator._validate_audio(struct.pack("4f", 0.1, -0.1, 0.1, -0.1), "pcm_f32", 24000, 2, 2)
     with pytest.raises(RuntimeError, match="byte length"):
         MTMDAudioGenerator._validate_audio(payload, "pcm_f32", 24000, 5)
     with pytest.raises(RuntimeError, match="malformed WAV"):

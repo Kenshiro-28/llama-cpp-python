@@ -616,6 +616,12 @@ bindings for the current native APIs:
 - [`llama_cpp/_ggml.py`](llama_cpp/_ggml.py) contains the supported `ggml`
   backend bindings.
 
+The current source targets the bundled llama.cpp 1.0 API cleanup. Rebuild all
+native libraries together; deprecated model, vocabulary, and state exports have
+been removed. RPC now requires a compatible protocol 10 server. See the
+[native API migration guide](docs/wiki/modules/LlamaCppBindings.md#native-10-api-compatibility)
+before updating an existing low-level integration.
+
 The low-level examples cover streaming generation, chat templates, a
 reason/action tool loop, and model quantization. Start with the tutorial in
 [`examples/low_level_api`](examples/low_level_api):
@@ -875,17 +881,25 @@ response = llm.create_chat_completion(
 
 ##  Sampling Configuration & Usage (LlamaSamplingParams)
 
-The `Llama` class provides extensive control over the `llama.cpp` sampling chain during text generation. You can configure state-of-the-art sampling algorithms, dynamic temperature, and advanced repetition penalties directly via the `generate`, `create_completion`, or `__call__` methods.
+Configure sampling per request through `Llama.generate()`, `create_completion()`,
+or `__call__()`. Completion and chat methods use `temperature`; `generate()` and
+`sample()` use `temp`. The temperature default is `0.8` for text completion and
+token generation, and `0.2` for `create_chat_completion()`.
+`LlamaSamplingParams` is an internal configuration type,
+not an argument to the `Llama` constructor. See the
+[sampling reference](docs/wiki/core/Llama.md#sampling-parameters-and-precedence)
+for parameter mappings and mode precedence.
 
 ### Core Sampling Parameters
 
 These are the most common parameters used to control the randomness and focus of the model's output.
 
-* **`temperature`** (`float`, default: `0.80`): Controls the randomness of the generation. Higher values (e.g., `1.0`) make output more random, while lower values (e.g., `0.2`) make it more deterministic. Set to `<= 0.0` for greedy decoding.
+* **`temperature`** (`float`, default: `0.80`): Controls randomness. Higher values spread probability over more tokens. In ordinary sampling with dynamic temperature disabled, `<= 0.0` selects the maximum remaining logit.
 * **`top_k`** (`int`, default: `40`): Limits the next token selection to the K most probable tokens. Set to `<= 0` to use the full vocabulary size.
 * **`top_p`** (`float`, default: `0.95`): Nucleus sampling. Limits selection to a cumulative probability of P. Set to `1.0` to disable.
 * **`min_p`** (`float`, default: `0.05`): Minimum P sampling. Drops tokens with a probability less than `min_p` relative to the most likely token. Set to `0.0` to disable.
 * **`typical_p`** (`float`, default: `1.0`): Locally typical sampling. Adjusts probabilities based on the entropy of the distribution. Set to `1.0` to disable.
+* **`min_keep`** (`int`, default: `0`): Minimum candidate count for top-p, min-p, typical-p, and XTC filters. `0` adds no explicit minimum; it does not disable the filters.
 
 
 ### Advanced & Experimental Samplers
@@ -896,13 +910,13 @@ These are the most common parameters used to control the randomness and focus of
 
 
 * **Dynamic Temperature**: Adjusts the temperature dynamically based on the entropy of the current token distribution.
-* **`dynatemp_range`** (`float`, default: `0.0`): The range of the dynamic temperature. `0.0` disables it.
+* **`dynatemp_range`** (`float`, default: `0.0`): Positive values enable entropy-based temperature between `max(0, temperature - dynatemp_range)` and `temperature + dynatemp_range`. Non-positive values use plain temperature.
 * **`dynatemp_exponent`** (`float`, default: `1.0`): Controls how entropy maps to temperature.
 
 
 * **`top_n_sigma`** (`float`, default: `-1.0`): Limits selection to tokens with pre-softmax logits within $n * \sigma$ of the max logit. Set to `-1.0` to disable.
 * **Adaptive-P**: Dynamically adjusts the target probability using an exponential moving average (EMA).
-* **`adaptive_target`** (`float`, default: `-1.0`): The target probability (0.0 to 1.0). Negative values disable it.
+* **`adaptive_target`** (`float`, default: `-1.0`): Values from `0.0` to `1.0` enable Adaptive-P as the final token selector, replacing ordinary greedy/distribution selection. Negative values disable it. Prefer mild filtering, such as min-p, before Adaptive-P.
 * **`adaptive_decay`** (`float`, default: `0.9`): The EMA decay rate (0.0 to 0.99).
 
 
@@ -914,13 +928,18 @@ Mirostat actively maintains a target entropy (`tau`) during generation to preven
 * **`mirostat_tau`** (`float`, default: `5.0`): The target cross-entropy (surprisal) value.
 * **`mirostat_eta`** (`float`, default: `0.1`): The learning rate used to update the algorithm's internal state.
 
+Mirostat uses plain temperature followed by its own selector. It bypasses top-k,
+top-p, min-p, typical-p, XTC, top-n-sigma, dynamic temperature, Adaptive-P, and
+standard/DRY penalties, matching the native common sampler. User logit biases,
+model suppression, Python logits processors, grammar, and reasoning-budget
+constraints remain active.
 
 ### Repetition Penalties
 
 * **Standard Penalties**:
 * **`repeat_penalty`** (`float`, default: `1.0`): General penalty for repeated tokens. `1.0` = disabled.
-* **`frequency_penalty`** (`float`, default: `0.0`): Penalty based on the absolute frequency of a token in the prompt.
-* **`present_penalty`** (`float`, default: `0.0`): Flat penalty applied if a token is present anywhere in the context.
+* **`frequency_penalty`** (`float`, default: `0.0`): Penalty proportional to token frequency in the recent accepted-token history.
+* **`present_penalty`** (`float`, default: `0.0`): Flat penalty for tokens appearing in that history.
 * **`presence_penalty`** (`Optional[float]`, default: `None`): Compatibility alias accepted by `create_completion()`, `__call__()`, `create_chat_completion()`, and the OpenAI-compatible server. `present_penalty` remains the primary parameter and takes precedence when set to a non-default value.
 * **`penalty_last_n`** (`int`, default: `64`): The number of recent tokens to consider for standard penalties. `0` = disabled, `-1` = full context size.
 
@@ -932,6 +951,18 @@ Mirostat actively maintains a target entropy (`tau`) during generation to preven
 * **`dry_penalty_last_n`** (`int`, default: `64`): Tokens to scan for repetitions. `0` = disabled, `-1` = context size.
 * **`dry_seq_breakers`** (`list[str]`, default: `["\n", ":", "\"", "*"]`): Tokens that reset the DRY sequence matching.
 
+History includes the prompt and accepted generated tokens. `penalty_last_n=0`
+and `dry_penalty_last_n=0` disable their respective histories; `-1` is resolved
+by `Llama` to the initialized per-sequence context capacity. DRY requires
+`dry_base >= 1.0` and a nonzero multiplier. Native code skips empty breakers,
+truncates each breaker to 40 UTF-8 bytes, deduplicates them, and processes at
+most `LLAMA_DRY_MAX_SEQ_BREAKERS` (64) distinct breakers. A shorter breaker list
+reduces sampler initialization work.
+
+Low-level callers must pass the vocabulary size as the first argument to
+`llama_sampler_init_penalties(n_vocab, penalty_last_n, penalty_repeat,
+penalty_freq, penalty_present)`. The raw penalties and DRY APIs treat negative
+history lengths as zero; they do not resolve the Python `-1` context sentinel.
 
 ### Constraints & Callbacks
 
@@ -1067,7 +1098,8 @@ source based on the model and workload:
 | Mode | `SpeculativeType` | Draft source | MTMD chat support |
 |---|---|---|---|
 | MTP | `DRAFT_MTP` | Target NextN/MTP heads or a compatible external MTP GGUF | Image chat validated with Qwen3.5-9B-MTP |
-| DFlash / DFlash2 | `DRAFT_DFLASH` | External block-diffusion draft GGUF; selector metadata identifies DFlash2 | Not supported |
+| DFlash family | `DRAFT_DFLASH` | Native loader selects the external DFlash, DFlash2, DSpark, or LiliCorr head | Not supported |
+| DFlash2 / LiliCorr | `DRAFT_DFLASH2` / `DRAFT_LILICORR` | Explicit selector/scorer head selection; must match the loaded sidecar | Not supported |
 | DSpark | `DRAFT_DSPARK` | External DFlash-family GGUF with Markov/confidence heads | Not supported |
 | N-gram K | `NGRAM_MAP_K` | Previous matching positions in verified token history | Supports MTMD-prefilled prompts |
 | N-gram K4V | `NGRAM_MAP_K4V` | Up to four cached continuations per n-gram key | Supports MTMD-prefilled prompts |
@@ -1080,11 +1112,12 @@ Eagle3, draft-simple, and the other n-gram variants appear in
 `SpeculativeType` for `llama.cpp` API compatibility but do not yet have Python
 engines.
 
-DFlash, DFlash2, and DSpark share `LlamaDFlashDecoding`: target-layer features
+DFlash, DFlash2, DSpark, and LiliCorr share `LlamaDFlashDecoding`: target-layer features
 are passed through the fused draft decode path, with attention configuration
-selected from the sidecar metadata. All three require `draft_model_path`. DFlash2 uses the same
-`DRAFT_DFLASH` type and is selected automatically when the sidecar reports a
-non-zero `dflash.selector_top_k`. The requested `draft_n_max` is clamped to the
+selected from the sidecar metadata. All require `draft_model_path`. Generic
+`DRAFT_DFLASH` routes using `llama_model_dflash_variant()`; explicit types must
+match the loaded head. The engine's `resolved_type` reports the selected driver.
+The requested `draft_n_max` is clamped to the
 draft GGUF's trained block size; benchmark several values on the deployment
 hardware because a longer block is not always faster.
 
@@ -1374,7 +1407,9 @@ For Qwen3.5 image chat with speculative decoding, see
 ordinary-decoding comparison.
 
 For audio output, `MTMDAudioGenerator` provides non-streaming speech synthesis
-with Qwen3-TTS Base, Pocket TTS and Soprano. See [Text-to-Speech](#speech-synthesis-with-mtmd-text-to-speech)
+with Qwen3-TTS Base, Pocket TTS, Soprano, Chatterbox, Drama 3, Zonos3, Kokoro,
+tiny-voca and VoxCPM2, plus YuE2 stereo song generation.
+See [Text-to-Speech](#speech-synthesis-with-mtmd-text-to-speech)
 for supported models, downloadable weights, and examples.
 
 Below are the supported multi-modal models and their respective chat handlers (Python API) and chat formats (Server API).
@@ -1868,6 +1903,10 @@ print(res["choices"][0]["message"]["content"])
 
 The `Qwen3ASRChatHandler` is specifically designed for the Qwen3 Automatic Speech Recognition (ASR) models. Unlike standard multimodal models, this handler aggregates system prompts for instructions and automatically extracts audio data from the user's message, ignoring any user text.
 
+The transcript is returned in `content`. When the model emits a language prefix,
+the prefix appears in `reasoning_content`. Streaming responses expose the same
+fields in their deltas.
+
 > **⚠️ Important Note on Quantization:** > For Qwen3-ASR models, it is highly recommended to use the **BF16** version of the multimodal projector (`mmproj`). Other quantizations are known to cause severe audio degradation.
 
 **Example Code**: <details>
@@ -1977,11 +2016,16 @@ or server `chat_format`.
 
 | Model | Python API | Reference audio | Language |
 |:--- |:--- |:--- |:--- |
-| [Qwen3-TTS-12Hz-Base-GGUF](https://huggingface.co/JamePeng2023/Qwen3-TTS-12Hz-Base-GGUF) | `MTMDAudioGenerator` | Optional speaker reference | Selectable, including Chinese, English and Japanese |
+| [Qwen3-TTS-12Hz-Base-GGUF](https://huggingface.co/JamePeng2023/Qwen3-TTS-12Hz-Base-GGUF) | `MTMDAudioGenerator` | Optional reference audio and transcript | Selectable, including Chinese, English and Japanese |
 | Pocket TTS | `MTMDAudioGenerator` | Reference audio or predefined voice | Determined by the language-pack weights |
 | Soprano-80M / Soprano-1.1-80M | `MTMDAudioGenerator` | Unsupported; fixed voice | English; omit `language` |
 | Chatterbox Turbo / Multilingual V3 | `MTMDAudioGenerator` | Reference audio or predefined voice (first voice used by default) | Turbo: English; Multilingual V3: selectable |
-| Drama 3 | `MTMDAudioGenerator` | Unsupported; speaker tags in text | Determined by text; omit `language` |
+| Drama 3 | `MTMDAudioGenerator` | Optional reference audio and transcript | Determined by text |
+| Zonos3 Mini | `MTMDAudioGenerator` | Reference audio or predefined voice (first voice used by default) | Follows text; `language` selects text normalization |
+| YuE2-3B (songs) | `MTMDAudioGenerator` | Unsupported; `voice` selects score planning | Follows lyrics; omit `language` |
+| Kokoro | `MTMDAudioGenerator` | Predefined voices | English text or model phonemes for other languages |
+| tiny-voca | `MTMDAudioGenerator` | Predefined voices | English |
+| VoxCPM2 | `MTMDAudioGenerator` | Optional reference audio | Follows text |
 
 The Qwen repository currently provides **1.7B Base** backbone and mmproj files
 in BF16, F16 and Q8_0. The example below uses the tested BF16 pair. Download both
@@ -2020,9 +2064,10 @@ it for Qwen without a reference;
 encoded audio bytes, URLs and data URIs are also accepted. For Pocket, provide
 a reference or `voice="alba"` (when included in the weights), and omit `language`.
 Use the low-level `mtmd_gen_audio_voice_name` API to enumerate available voices.
-Qwen currently uses only the reference speaker
-embedding: `ref_text`-conditioned full cloning, CustomVoice and preset speaker
-IDs are not supported. The FA option controls mmproj independently of the backbone.
+For Qwen3-TTS Base, pass the clip's transcript as `speaker_ref_text` for in-context
+voice cloning. This requires a clip of at most 30 seconds and an mmproj converted
+with the speech tokenizer encoder. Otherwise the helper uses the speaker embedding.
+The FA option controls mmproj independently of the backbone.
 
 For Chatterbox, supply a reference or use a voice included in the weights.
 Omitting both selects the first predefined voice. Multilingual V3 requires
@@ -2032,16 +2077,43 @@ reconvert older backbones with the current vendor converter if this flag is
 missing. Python validates the metadata and paired capacity without changing
 `n_seq_max`: the value `2` already includes both CFG branches. Turbo does not
 require this flag or paired sequences.
-See the [vendor conversion guide](vendor/llama.cpp/tools/tts/README.md#chatterbox).
+See the [vendor conversion guide](vendor/llama.cpp/docs/multimodal/tts.md#chatterbox).
+
+Zonos3 Mini supports predefined voices or `speaker_reference`, with optional
+`speed` (relative rate) and `loudness` (negative LUFS; `0` uses the model default).
+Choose a preset with `voice="Imogen_en-British_F_1"`, or supply
+`speaker_reference="/path/to/reference.wav"`; these options are mutually exclusive.
+Speed and loudness condition the model without guaranteeing exact duration or LUFS.
+The named `tts` template handles language-specific text normalization. Use matching
+backbone/F32 mmproj files; see the [Zonos3 guide](docs/wiki/examples/audio/audio-tts.md#zonos3).
 
 Drama 3 uses helper-managed sampling and 44.1 kHz audio. Put `<|speaker:0|>`
-through `<|speaker:15|>` in the text for different speakers; omit `language`,
-`voice` and `speaker_reference`. Only `seed` affects its sampling; generation
-is also bounded by the native codebook tower's 4096-position limit.
+through `<|speaker:15|>` in the text for different speakers. To clone a voice,
+use an mmproj with the codec encoder and pass `speaker_reference` and
+`speaker_ref_text`. The prompt and generation share the codec tower's
+4096-position limit. See the [TTS guide](docs/wiki/examples/audio/audio-tts.md#model-options).
 
 For Soprano, use matching backbone and mmproj files, supply English text, and
 omit both `speaker_reference` and `language`. See the
 [Soprano guide](docs/wiki/examples/audio/audio-tts.md#soprano) for conversion and usage.
+
+For Kokoro and tiny-voca, pass `raw_prompt=True` (CLI `--raw-prompt`) to speak
+model phonemes directly. See the [phoneme examples](docs/wiki/examples/audio/audio-tts.md#kokoro-and-tiny-voca).
+
+VoxCPM2 generates 48 kHz mono speech. Prefix the text with a voice description
+in parentheses or supply a reference clip. See the [VoxCPM2 guide](docs/wiki/examples/audio/audio-tts.md#voxcpm2).
+
+YuE2 generates 48 kHz stereo songs from `[Tags]`/`[Lyrics]` text. Use the model's
+training context (`n_ctx=0`) and F16 KV; `voice="full"`, `"melody"` or `"off"`
+selects score planning. Pass `max_frames=None` for the native generation limit.
+The native limit is about 6 minutes (9000 audio codes at 40 ms each); EOS or
+context pressure can end a song earlier. With `voice="off"`, `max_frames=750`
+caps audio near 30 seconds; in full/melody modes, score tokens share that budget.
+These limits do not enforce an exact duration. CLI `--max-frames 0` selects the
+native limit.
+Guidance requires a CFG-enabled backbone with `n_seq_max=2, kv_unified=True`.
+See the [YuE2 guide](docs/wiki/examples/audio/audio-tts.md#yue2) for conversion,
+`cfg_scale`, `flow_steps`, and examples.
 
 The result contains complete WAV or raw float32 PCM audio. Invalid audio raises
 an error; `finish_reason="length"` means the generation-step limit was reached
@@ -2049,7 +2121,11 @@ and speech may be incomplete. There is no streaming output yet.
 
 - [TTS API guide and limitations](docs/wiki/examples/audio/audio-tts.md)
 - [CLI examples: reference voices, multilingual and batch synthesis](examples/high_level_api/mtmd_tts.py)
-- [Streamlit playground: upload, recording, playback and downloads](examples/streamlit_tts/README.md)
+- [Streamlit playground: preset voices, reference audio, speed/loudness, playback and downloads](examples/streamlit_tts/README.md)
+
+The Streamlit demo supports Zonos3 Mini, Qwen3-TTS Base, Pocket TTS and Soprano.
+Speed and loudness controls are available for Zonos3 only; replace the
+`/path/to/model/...` placeholders with matching local GGUF files in the sidebar.
 
 ## Comprehensive Omni MultiModal Example: Gemma-4 (Vision + Audio + Video + Text)
 

@@ -12,7 +12,9 @@ import sys
 import threading
 import wave
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing_extensions import Self
 from typing import (
@@ -40,8 +42,10 @@ import llama_cpp.llama_grammar as llama_grammar
 
 if TYPE_CHECKING:
     import llama_cpp.llama as llama_core
+    import llama_cpp.mtmd_cpp as mtmd_cpp
 
 from ._logger import ggml_log_callback
+from ._ggml import GGMLType
 
 from llama_cpp.llama_chat_format import (
     _convert_completion_to_chat,
@@ -67,6 +71,7 @@ class MTMDInputChunks:
     """Request-scoped native chunks; encode() returns independently owned data."""
 
     def __init__(self, handler, chunks):
+        """Track the native chunks and their token and position counts for this request."""
         self._handler = handler
         self._chunks = chunks
         self.n_tokens = handler._mtmd_cpp.mtmd_helper_get_n_tokens(chunks)
@@ -80,7 +85,7 @@ class MTMDInputChunks:
 
 
 class MTMDBaseHandler:
-    """Shared mtmd configuration, context lifecycle, and media loading."""
+    """Shared MTMD configuration, media processing, and native resource management."""
 
     def __init__(
         self,
@@ -96,8 +101,10 @@ class MTMDBaseHandler:
         video_timestamp_interval_ms: Optional[int] = None,
         flash_attn: Optional[bool] = None,
         video_no_soundtrack: Optional[bool] = None,
+        video_decoder: Optional[mtmd_cpp.mtmd_helper_video_decoder] = None,
         **kwargs
     ):
+        """Configure the projector and media decoders for lazy initialization."""
 
         self.log_prefix = self.__class__.__name__
         self.verbose = verbose
@@ -153,6 +160,7 @@ class MTMDBaseHandler:
             video_ffmpeg_bin_dir,
             video_timestamp_interval_ms,
             video_no_soundtrack,
+            video_decoder,
         )
         if mtmd_helper_init_opt is not None and any(
             value is not None for value in video_overrides
@@ -218,6 +226,22 @@ class MTMDBaseHandler:
                     video_timestamp_interval_ms
                 )
 
+        # Keep decoder/callback owners alive until native child cleanup finishes.
+        # Callbacks may run concurrently; do not mutate the table while open.
+        self._video_decoder = None
+        if video_decoder is not None:
+            if not isinstance(video_decoder, mtmd_cpp.mtmd_helper_video_decoder):
+                raise TypeError("video_decoder must be an mtmd_helper_video_decoder instance")
+            self._mtmd_helper_init_opt.video_params.decoder = ctypes.pointer(video_decoder)
+        decoder_ptr = self._mtmd_helper_init_opt.video_params.decoder
+        if decoder_ptr:
+            decoder = decoder_ptr.contents
+            if not all((decoder.open, decoder.read_frame, decoder.close)):
+                raise ValueError("video_decoder requires open, read_frame and close callbacks")
+            self._video_decoder = video_decoder if video_decoder is not None else decoder
+        # Distinguish decoder output across handlers without invalidating repeated requests.
+        self._video_decoder_cache_key = os.urandom(16).hex() if decoder_ptr else None
+
         self.is_support_vision = False
         self.is_support_audio = False
         self.is_support_video = False
@@ -231,15 +255,24 @@ class MTMDBaseHandler:
         self._bound_model = None
 
     def _init_mtmd_context(self, llama_model: llama_core.Llama):
-        """Initialize mtmd context with the llama model."""
-        self._require_model_open(llama_model)
-        if self._closed:
-            raise RuntimeError("MTMD handler is closed")
-        if self.mtmd_ctx is not None:
-            if self._bound_model is not None and self._bound_model is not llama_model:
-                raise ValueError("MTMD handler is bound to a different Llama model")
-            return
+        """Bind the projector after initialization succeeds and reuse it for the same Llama instance."""
+        with self._mtmd_lock:
+            self._require_model_open(llama_model)
+            if self._closed:
+                raise RuntimeError("MTMD handler is closed")
+            if self.mtmd_ctx is not None:
+                if self._bound_model is not llama_model:
+                    raise ValueError("MTMD handler is bound to a different Llama model")
+                return
+            try:
+                self._open_mtmd_context(llama_model)
+            except BaseException:
+                self._release_projector()
+                raise
+            self._bound_model = llama_model
 
+    def _open_mtmd_context(self, llama_model: llama_core.Llama):
+        """Load the projector for this model and query its media capabilities."""
         self._mtmd_cpp.mtmd_helper_log_set(ggml_log_callback, ctypes.c_void_p(0))
 
         # Get default parameters
@@ -264,9 +297,6 @@ class MTMDBaseHandler:
                                 f"cannot be less than image_min_tokens ({self.image_min_tokens}).")
         self.mctx_params.batch_max_tokens = self.batch_max_tokens
 
-        # Cache the mtmd_default_marker
-        self.media_marker = self._mtmd_cpp.mtmd_default_marker().decode('utf-8')
-
         # Initialize mtmd context
         self.mtmd_ctx = self._mtmd_cpp.mtmd_init_from_file(
             self.mmproj_path.encode(),
@@ -276,7 +306,6 @@ class MTMDBaseHandler:
 
         if self.mtmd_ctx is None:
             raise ValueError(f"{self.log_prefix}(_init_mtmd_context): Failed to load mtmd context from: {self.mmproj_path}")
-        self._bound_model = llama_model
         self.media_marker = self._mtmd_cpp.mtmd_get_marker(self.mtmd_ctx).decode("utf-8")
         self.capabilities = self._query_capabilities(llama_model)
 
@@ -299,7 +328,8 @@ class MTMDBaseHandler:
                 print(f"{self.log_prefix}(_init_mtmd_context): Audio is NOT supported by this mmproj model backend.", file=sys.stderr)
 
         # Check if video is supported
-        self.is_support_video = self.capabilities.video
+        self.is_support_video = bool(self.capabilities.video or
+                                     (self.capabilities.vision and self._video_decoder is not None))
         if self.is_support_video:
             if self.verbose:
                 print(f"{self.log_prefix}(_init_mtmd_context): Video support detected.", file=sys.stderr)
@@ -308,6 +338,7 @@ class MTMDBaseHandler:
                 print(f"{self.log_prefix}(_init_mtmd_context): Video support is NOT available in this build.", file=sys.stderr)
 
     def _query_capabilities(self, llama_model: llama_core.Llama):
+        """Read the native capability report or assemble it from legacy queries."""
         mtmd = self._mtmd_cpp
         query = getattr(mtmd, "mtmd_helper_get_capabilities", None)
         if query is not None and not getattr(query, "__ctypes_optional__", False):
@@ -333,7 +364,9 @@ class MTMDBaseHandler:
             vision=mtmd.mtmd_support_vision(self.mtmd_ctx),
             audio=mtmd.mtmd_support_audio(self.mtmd_ctx),
             video=mtmd.mtmd_helper_support_video(self.mtmd_ctx),
-            audio_stream=audio_stream, text_gen=text_gen,
+            audio_stream=audio_stream,
+            audio_duplex=audio_stream and audio_type == types.MTMD_GEN_AUDIO_TYPE_MOSHI,
+            text_gen=text_gen,
             audio_gen=audio_gen,
             audio_gen_spk_ref=audio_type in (
                 types.MTMD_GEN_AUDIO_TYPE_QWEN3TTS, types.MTMD_GEN_AUDIO_TYPE_POCKETTTS,
@@ -342,33 +375,48 @@ class MTMDBaseHandler:
 
     def close(self) -> None:
         """Explicitly free the shared mtmd resources."""
+        # A decoder worker must not wait on the lock held by its requesting thread.
+        if getattr(self, "_active_requests", 0):
+            raise RuntimeError("Cannot close MTMD handler inside an active request")
         with getattr(self, "_mtmd_lock", ExitStack()):
             if getattr(self, "_active_requests", 0):
                 raise RuntimeError("Cannot close MTMD handler inside an active request")
             self._close_resources()
 
     def _close_resources(self) -> None:
+        """Close dependent resources and the projector before releasing decoder callbacks."""
         cleanup = getattr(self, "_exit_stack", None)
         self._exit_stack = None
         self._closed = True
-        self._bound_model = None
-        self.mctx_params = None
-        self.capabilities = None
         try:
             # Dependent resources must be freed before the mtmd context.
             if cleanup is not None:
                 cleanup.close()
         finally:
-            if getattr(self, "mtmd_ctx", None) is not None:
-                ctx, self.mtmd_ctx = self.mtmd_ctx, None
-                self._mtmd_cpp.mtmd_free(ctx)
+            try:
+                self._release_projector()
+            finally:
+                # Native video close callbacks must finish before dropping these owners.
+                self._video_decoder = None
+                self._mtmd_helper_init_opt = None
+
+    def _release_projector(self):
+        """Release the native projector and clear its model binding and capabilities."""
+        ctx = getattr(self, "mtmd_ctx", None)
+        self.mtmd_ctx = self._bound_model = self.mctx_params = self.capabilities = None
+        self.media_marker = None
+        self.is_support_vision = self.is_support_audio = self.is_support_video = False
+        if ctx is not None:
+            self._mtmd_cpp.mtmd_free(ctx)
 
     @staticmethod
     def _require_model_open(model) -> None:
+        """Raise if the Llama instance has already released its context."""
         if hasattr(model, "_ctx") and (model._ctx is None or not model._ctx.ctx):
             raise RuntimeError("Llama model is closed")
 
     def __del__(self) -> None:
+        """Attempt to close native resources during finalization."""
         try:
             self.close()
         except Exception:
@@ -411,6 +459,7 @@ class MTMDBaseHandler:
                     native = self._mtmd_cpp
 
                     def bitmap(payload):
+                        """Decode an image or audio payload and register its native resources for cleanup."""
                         image, video = self._create_bitmap_from_bytes(payload)
                         if video:
                             cleanup.callback(native.mtmd_helper_video_free, video)
@@ -482,6 +531,7 @@ class MTMDBaseHandler:
                 batch = None
 
                 def flush():
+                    """Encode pending chunks and copy their features before releasing the batch."""
                     nonlocal batch
                     if not pending:
                         return
@@ -550,7 +600,7 @@ class MTMDBaseHandler:
         Supported formats:
           - Images (via stb_image): jpg, png, bmp, etc.
           - Audio (via miniaudio): wav, mp3, flac.
-          - Video: requires MTMD_VIDEO support and ffmpeg/ffprobe at runtime.
+          - Video: uses a custom decoder, or MTMD_VIDEO with ffmpeg/ffprobe.
 
         Note:
           - Media types (Image vs. Audio) are auto-detected by the C++ backend using magic bytes.
@@ -804,6 +854,7 @@ class MTMDBaseHandler:
         cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
         **kwargs: Any,
     ) -> Self:
+        """Create a handler from a matching projector file on the Hugging Face Hub."""
         import fnmatch
         from pathlib import Path
 
@@ -966,7 +1017,7 @@ class MTMDEmbeddingHandler(MTMDBaseHandler):
 
 @dataclass(frozen=True)
 class GeneratedAudio:
-    """Owned mono audio data. Raw PCM uses native-endian float32 samples."""
+    """Owned audio; n_samples is per channel, raw PCM is interleaved native float32."""
 
     data: bytes
     sample_rate: int
@@ -977,6 +1028,7 @@ class GeneratedAudio:
 
     @property
     def duration(self) -> float:
+        """Return the duration of the generated audio in seconds."""
         return self.n_samples / self.sample_rate
 
     def save(self, path: Union[str, os.PathLike[str]]) -> None:
@@ -985,8 +1037,17 @@ class GeneratedAudio:
             output.write(self.data)
 
 
+class _TTSTemplateEnvironment(ImmutableSandboxedEnvironment):
+    def is_safe_attribute(self, obj, attr, value):
+        """Allow list.append in TTS templates and apply sandbox rules to other attributes."""
+        # Kokoro appends candidate pronunciations to lists created by its template.
+        if type(obj) is list and attr == "append":
+            return True
+        return super().is_safe_attribute(obj, attr, value)
+
+
 class MTMDAudioGenerator(MTMDBaseHandler):
-    """Non-streaming speech synthesis using the vendor audio generation helper.
+    """Non-streaming audio generation using the vendor helper.
 
     Use a dedicated Llama with embeddings=True and pooling_type=NONE. Requests
     clear its KV and Python token state. Do not use or close that Llama from
@@ -997,21 +1058,19 @@ class MTMDAudioGenerator(MTMDBaseHandler):
     """
 
     def __init__(self, *args, flash_attn: Optional[bool] = None, **kwargs):
+        """Prepare the projector and request lock for speech synthesis."""
         self._request_lock = threading.Lock()
-        self._closed = False
-        self._bound_llama = None
         self._audio_ctx = None
         super().__init__(*args, flash_attn=flash_attn, **kwargs)
 
     def __enter__(self) -> Self:
+        """Return the open generator for a managed synthesis session."""
         if self._closed:
             raise RuntimeError("Audio generator is closed")
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self.close()
-
     def close(self) -> None:
+        """Release synthesis resources when the generator is idle."""
         lock = getattr(self, "_request_lock", None)
         if lock is None:
             super().close()
@@ -1019,22 +1078,14 @@ class MTMDAudioGenerator(MTMDBaseHandler):
         if not lock.acquire(blocking=False):
             raise RuntimeError("Cannot close audio generator during synthesis")
         try:
-            self._closed = True
-            try:
-                super().close()
-            finally:
-                self._audio_ctx = None
-                self._bound_llama = None
+            super().close()
         finally:
+            if getattr(self, "_closed", False):
+                self._audio_ctx = None
             lock.release()
 
-    def _init_mtmd_context(self, llama_model: llama_core.Llama):
-        if self._bound_llama is not None and self._bound_llama is not llama_model:
-            raise ValueError("Audio generator is already bound to a different Llama")
-        self._bound_llama = llama_model
-        super()._init_mtmd_context(llama_model)
-
     def _create_audio_sampler(self, llama, *, seed, temperature, top_k, top_p, min_p, repeat_penalty):
+        """Build the backbone token sampler for the current speech request."""
         from ._internals import LlamaSamplingContext, LlamaSamplingParams
 
         return LlamaSamplingContext(
@@ -1046,28 +1097,79 @@ class MTMDAudioGenerator(MTMDBaseHandler):
             model=llama._model,
         )
 
+    def _tts_g2p(self, word: str) -> Optional[str]:
+        """Look up an unknown word with the projector, as in llama-tts."""
+        if not isinstance(word, str) or "\x00" in word:
+            raise ValueError("tts_g2p expects a string without NUL characters")
+        buf = ctypes.create_string_buffer(512)
+        size = self._mtmd_cpp.mtmd_gen_audio_g2p(self.mtmd_ctx, word.encode("utf-8"), buf, len(buf))
+        return buf.value.decode("utf-8") if size > 0 else None
+
+    def _render_tts_prompt(self, llama, text, language, voice, *, allow_phonemes=False):
+        """Render the model's named TTS template, including native-compatible normalization."""
+        from ._utils import make_tts_dict, tts_norm_scan, tts_norm_sub
+
+        if not hasattr(self, "_tts_template"):
+            source = llama._model.model_chat_template(b"tts")
+            if not source:
+                if allow_phonemes:
+                    return text
+                raise ValueError("This audio model requires a named 'tts' template in the backbone GGUF")
+            # Model dictionaries contain string keys and JSON values; match native skip rules.
+            model, lib = llama._model.model, llama_cpp_lib
+            dictionaries = {}
+            for index in range(lib.llama_model_meta_arr_n(model, b"tokenizer.tts_dicts")):
+                name = lib.llama_model_meta_arr_str(model, b"tokenizer.tts_dicts", index)
+                if name is None:
+                    continue
+                prefix = b"tokenizer.tts_dict." + name
+                count = lib.llama_model_meta_arr_n(model, prefix + b".keys")
+                if count < 0 or lib.llama_model_meta_arr_n(model, prefix + b".values") != count:
+                    continue
+                arrays = [[lib.llama_model_meta_arr_str(model, prefix + suffix, i)
+                           for i in range(count)] for suffix in (b".keys", b".values")]
+                if any(value is None for values in arrays for value in values):
+                    continue
+                dictionaries[name.decode("utf-8")] = {
+                    label: [value.decode("utf-8") for value in values]
+                    for label, values in zip(("keys", "values"), arrays)
+                }
+            environment = _TTSTemplateEnvironment(trim_blocks=True, lstrip_blocks=True)
+            environment.globals.update(tts_norm_scan=tts_norm_scan, tts_norm_sub=tts_norm_sub,
+                                       tts_dict=make_tts_dict(dictionaries),
+                                       raise_exception=Jinja2ChatFormatter.raise_exception)
+            self._tts_template = environment.from_string(source)
+        prompt = self._tts_template.render(messages=[{"role": "user", "content": text}],
+                                           language=language or "", voice=voice or "", tts_g2p=self._tts_g2p)
+        if not prompt.strip() or "\x00" in prompt:
+            raise ValueError("TTS template returned empty or invalid text")
+        return prompt
+
     @staticmethod
-    def _validate_audio(data: bytes, response_format: str, rate: int, samples: int) -> None:
+    def _validate_audio(data: bytes, response_format: str, rate: int, samples: int, channels: int = 1) -> None:
         """Reject malformed buffers and clearly invalid signals, not low volume speech."""
         import numpy as np
 
+        if rate <= 0 or channels <= 0:
+            raise RuntimeError("TTS returned invalid sample rate or channel count")
         if samples <= 0:
             raise RuntimeError("TTS returned empty audio")
         if response_format == "wav":
             try:
                 with wave.open(io.BytesIO(data), "rb") as wav:
-                    if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) != (1, 2, rate, samples):
+                    if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) != (channels, 2, rate, samples):
                         raise RuntimeError("TTS WAV metadata does not match the output metadata")
                     payload = wav.readframes(samples)
-                if len(payload) != samples * 2:
+                if len(payload) != samples * channels * 2:
                     raise RuntimeError("TTS returned truncated WAV samples")
                 signal = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
             except (wave.Error, EOFError) as exc:
                 raise RuntimeError("TTS returned malformed WAV data") from exc
         else:
-            if len(data) != samples * 4:
+            if len(data) != samples * channels * 4:
                 raise RuntimeError("TTS PCM byte length does not match the sample count")
             signal = np.frombuffer(data, dtype=np.float32)
+        signal = signal.reshape(samples, channels)
         if not np.isfinite(signal).all():
             raise RuntimeError("TTS returned non-finite audio samples (NaN or infinity)")
         if np.max(np.abs(signal)) > 1.0:
@@ -1080,15 +1182,20 @@ class MTMDAudioGenerator(MTMDBaseHandler):
 
     @staticmethod
     def _check_audio_abort(llama: llama_core.Llama) -> None:
+        """Raise InterruptedError when the caller cancels synthesis."""
         if llama._abort_event.is_set():
             raise InterruptedError("Speech synthesis aborted")
 
     def _check_audio_result(self, llama: llama_core.Llama, result: int, stage: str) -> None:
+        """Translate cancellation and native TTS status codes into Python exceptions."""
         self._check_audio_abort(llama)
+        if stage == "set_input" and result == 2:
+            raise ValueError("TTS input is invalid for this model (code 2); check model-specific input and delivery settings")
         if result != 0:
             raise RuntimeError(f"TTS {stage} failed (code {result})")
 
     def _decode_audio(self, llama: llama_core.Llama, n_batch: int, sampler, max_frames: int) -> Literal["stop", "length"]:
+        """Evaluate the speech prompt and generate frames until the model stops or the limit is reached."""
         mtmd = self._mtmd_cpp
         while True:
             self._check_audio_abort(llama)
@@ -1125,6 +1232,7 @@ class MTMDAudioGenerator(MTMDBaseHandler):
         self, llama: llama_core.Llama, response_format: Literal["wav", "pcm_f32"],
         finish_reason: Literal["stop", "length"],
     ) -> GeneratedAudio:
+        """Copy and validate the native audio buffer and return it with its metadata."""
         mtmd = self._mtmd_cpp
         rate, data, size, samples = ctypes.c_int32(), ctypes.c_char_p(), ctypes.c_size_t(), ctypes.c_int64()
         self._check_audio_result(llama, mtmd.mtmd_helper_gen_audio_get_output(
@@ -1133,11 +1241,12 @@ class MTMDAudioGenerator(MTMDBaseHandler):
         if rate.value <= 0 or samples.value < 0 or (size.value and not data):
             raise RuntimeError("TTS returned invalid audio metadata or buffer")
         audio_data = ctypes.string_at(data, size.value) if size.value else b""
-        self._validate_audio(audio_data, response_format, rate.value, samples.value)
+        channels = mtmd.mtmd_gen_audio_get_info(self.mtmd_ctx).n_channels
+        self._validate_audio(audio_data, response_format, rate.value, samples.value, channels)
         return GeneratedAudio(
             data=audio_data,
             sample_rate=rate.value, n_samples=samples.value,
-            format=response_format, finish_reason=finish_reason,
+            format=response_format, finish_reason=finish_reason, channels=channels,
         )
 
     def create_speech(
@@ -1149,32 +1258,58 @@ class MTMDAudioGenerator(MTMDBaseHandler):
         speaker_reference: Optional[Union[str, os.PathLike[str], bytes]] = None,
         voice: Optional[str] = None,
         response_format: Literal["wav", "pcm_f32"] = "wav",
-        max_frames: int = 512,
+        max_frames: Optional[int] = 512,
         seed: Optional[int] = None,
         temperature: Optional[float] = None,
         top_k: int = 40,
         top_p: float = 0.95,
         min_p: float = 0.05,
         repeat_penalty: float = 1.05,
+        speed: float = 1.0,
+        loudness: float = 0.0,
+        cfg_scale: float = 0.0,
+        flow_steps: int = 0,
+        speaker_ref_text: Optional[str] = None,
+        raw_prompt: bool = False,
     ) -> GeneratedAudio:
         """Synthesize complete audio and return a Python-owned result.
 
+        Set raw_prompt=True to skip TTS template rendering and pass text directly
+        to the native helper, for example to supply Kokoro or tiny-voca phonemes.
+
         Qwen3-TTS uses the sampling options; top_k/top_p also reach its code
         predictor (top_k <= 0 selects the helper default for that stage).
+        Pass speaker_ref_text with a Qwen reference clip for transcript-conditioned
+        cloning. The helper falls back to the speaker embedding if codes are unavailable.
         Pocket TTS requires speaker_reference or a predefined voice and selects
         language from its weights. It uses temperature as the flow noise scale
         (0 disables noise) and ignores token sampling options except seed.
         temperature=None uses 0.8 for backbone sampling and the native model
-        default for Pocket; an explicit value overrides the relevant stage.
+        default for Pocket and VoxCPM2; an explicit value overrides the relevant stage.
         Soprano uses token sampling and a fixed English voice; omit language
         and speaker_reference, and allow at least two generated frames.
         Chatterbox uses token sampling and a reference or predefined voice.
         Its multilingual variant requires a CFG-enabled backbone,
         n_seq_max >= 2 and kv_unified=True; sequence capacity is not changed.
-        Drama 3 samples inside the helper; only seed affects sampling. Put
-        speaker tags in text and omit language, voice and speaker_reference.
+        Drama 3 samples inside the helper. Put speaker tags in text and omit
+        language and voice. For cloning, pass speaker_reference and optionally
+        speaker_ref_text with an mmproj that includes the reference encoder.
+        Zonos3 supports voice/reference audio, native frame temperature, speed
+        (> 0) and loudness (negative LUFS, or 0 for the model default). Its
+        named TTS template normalizes text using language; other sampling
+        options follow the native helper. Kokoro and tiny-voca also accept speed
+        and predefined voices. Supply phonemes when the GGUF has no TTS template.
+        VoxCPM2 generates 48 kHz mono audio with optional reference audio.
+        It uses the language and any voice description from text. temperature
+        scales flow noise, cfg_scale controls latent guidance, and flow_steps
+        accepts 2–32 or 0 for the native default.
+        YuE2 generates 48 kHz stereo songs from [Tags]/[Lyrics] text. voice
+        selects full/melody/off planning; cfg_scale and flow_steps default to
+        native settings. Use the model's training context and F16 KV; guided
+        requests need a CFG-enabled backbone and two sequences with unified KV.
         References accept encoded audio bytes, local paths, URLs or data URIs.
-        max_frames limits helper generation steps, not text tokens or seconds.
+        max_frames limits helper steps, not text tokens or seconds. None uses
+        the native model limit; zero lets the pipeline stop at EOS or its own limits.
         Llama.abort() interrupts synthesis with InterruptedError.
         """
         if not self._request_lock.acquire(blocking=False):
@@ -1184,6 +1319,8 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                 raise RuntimeError("Audio generator is closed")
             if not isinstance(text, str) or not text.strip() or "\x00" in text:
                 raise ValueError("text must be a non-empty string without NUL characters")
+            if not isinstance(raw_prompt, bool):
+                raise ValueError("raw_prompt must be a bool")
             if language is not None and (
                 not isinstance(language, str) or not language.strip() or "\x00" in language
             ):
@@ -1192,10 +1329,17 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                 raise ValueError("voice must be a non-empty string without NUL characters")
             if voice is not None and speaker_reference is not None:
                 raise ValueError("voice and speaker_reference are mutually exclusive")
+            if speaker_ref_text is not None:
+                if not isinstance(speaker_ref_text, str) or not speaker_ref_text.strip() or "\x00" in speaker_ref_text:
+                    raise ValueError("speaker_ref_text must be a non-empty string without NUL characters")
+                if speaker_reference is None:
+                    raise ValueError("speaker_ref_text requires speaker_reference")
             if response_format not in ("wav", "pcm_f32"):
                 raise ValueError("response_format must be 'wav' or 'pcm_f32'")
-            if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames <= 0:
-                raise ValueError("max_frames must be a positive integer")
+            if max_frames is not None and (
+                isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames <= 0
+            ):
+                raise ValueError("max_frames must be a positive integer or None")
             if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 0xFFFFFFFF):
                 raise ValueError("seed must be a uint32 integer or None")
             if not isinstance(top_k, int) or isinstance(top_k, bool) or not -(2**31) <= top_k < 2**31:
@@ -1208,6 +1352,18 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                 raise ValueError("temperature must be a finite nonnegative float32 value or None")
             if not 0 < top_p <= 1 or not 0 <= min_p <= 1 or repeat_penalty <= 0:
                 raise ValueError("Invalid top_p, min_p or repeat_penalty")
+            if (isinstance(speed, bool) or not isinstance(speed, (int, float)) or
+                not math.isfinite(speed) or not 0 < speed <= 3.4028234663852886e38 or ctypes.c_float(speed).value == 0):
+                raise ValueError("speed must be a finite positive float32 value")
+            if (isinstance(loudness, bool) or not isinstance(loudness, (int, float)) or
+                not math.isfinite(loudness) or not -3.4028234663852886e38 <= loudness <= 0):
+                raise ValueError("loudness must be finite negative LUFS, or 0 for the model default")
+            if (isinstance(cfg_scale, bool) or not isinstance(cfg_scale, (int, float)) or
+                not math.isfinite(cfg_scale) or not 0 <= cfg_scale <= 3.4028234663852886e38 or
+                (cfg_scale > 0 and ctypes.c_float(cfg_scale).value == 0)):
+                raise ValueError("cfg_scale must be a finite nonnegative float32 value")
+            if isinstance(flow_steps, bool) or not isinstance(flow_steps, int) or not 0 <= flow_steps <= 1024:
+                raise ValueError("flow_steps must be an integer in [0, 1024]")
             if not getattr(llama._ctx, "ctx", None) or llama.context_params is None:
                 raise RuntimeError("Llama is closed")
             if not llama.context_params.embeddings or llama._ctx.pooling_type() != llama_cpp_lib.LLAMA_POOLING_TYPE_NONE:
@@ -1225,24 +1381,67 @@ class MTMDAudioGenerator(MTMDBaseHandler):
             is_soprano = info.type == types.MTMD_GEN_AUDIO_TYPE_SOPRANO
             is_chatterbox = info.type == types.MTMD_GEN_AUDIO_TYPE_CHATTERBOX
             is_drama = info.type == types.MTMD_GEN_AUDIO_TYPE_DRAMA3
+            is_zonos = info.type == types.MTMD_GEN_AUDIO_TYPE_ZONOS3
+            is_yue2 = info.type == types.MTMD_GEN_AUDIO_TYPE_YUE2
+            is_voxcpm2 = info.type == types.MTMD_GEN_AUDIO_TYPE_VOXCPM2
+            is_phoneme_model = info.type in (types.MTMD_GEN_AUDIO_TYPE_KOKORO, types.MTMD_GEN_AUDIO_TYPE_TINY_VOCA)
             if info.type not in (
                 types.MTMD_GEN_AUDIO_TYPE_QWEN3TTS,
                 types.MTMD_GEN_AUDIO_TYPE_POCKETTTS,
                 types.MTMD_GEN_AUDIO_TYPE_SOPRANO,
                 types.MTMD_GEN_AUDIO_TYPE_CHATTERBOX,
                 types.MTMD_GEN_AUDIO_TYPE_DRAMA3,
+                types.MTMD_GEN_AUDIO_TYPE_ZONOS3,
+                types.MTMD_GEN_AUDIO_TYPE_YUE2,
+                types.MTMD_GEN_AUDIO_TYPE_KOKORO,
+                types.MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
+                types.MTMD_GEN_AUDIO_TYPE_VOXCPM2,
             ):
                 raise ValueError("mmproj does not provide a supported TTS pipeline")
-            if is_drama:
+            if speaker_ref_text is not None and not (is_qwen or is_drama):
+                raise ValueError("speaker_ref_text is supported only for Qwen3-TTS Base and Drama 3")
+            if loudness != 0.0 and not is_zonos:
+                raise ValueError("Non-default loudness requires Zonos3")
+            if speed != 1.0 and not (is_zonos or is_phoneme_model):
+                raise ValueError("Non-default speed requires Zonos3, Kokoro or tiny-voca")
+            if is_phoneme_model and speaker_reference is not None:
+                raise ValueError("Kokoro and tiny-voca use predefined voices; omit speaker_reference")
+            if info.type == types.MTMD_GEN_AUDIO_TYPE_TINY_VOCA and not 0.25 <= ctypes.c_float(speed).value <= 4:
+                raise ValueError("tiny-voca speed must be between 0.25 and 4")
+            if not (is_yue2 or is_voxcpm2) and (cfg_scale != 0.0 or flow_steps != 0):
+                raise ValueError("Non-default cfg_scale and flow_steps require YuE2 or VoxCPM2")
+            if is_voxcpm2:
+                if language is not None:
+                    raise ValueError("VoxCPM2 determines language from text; omit language")
+                if flow_steps and not 2 <= flow_steps <= 32:
+                    raise ValueError("VoxCPM2 flow_steps must be between 2 and 32, or 0 for the default")
+            if is_yue2:
                 if speaker_reference is not None:
-                    raise ValueError("Drama 3 does not support speaker_reference")
+                    raise ValueError("YuE2 does not support speaker_reference")
+                if language is not None:
+                    raise ValueError("YuE2 determines language from lyrics; omit language")
+                if voice is not None and voice.lower() not in ("full", "melody", "off"):
+                    raise ValueError("YuE2 voice must be full, melody or off (score planning mode)")
+                required = llama._model.n_ctx_train()
+                if llama._ctx.n_ctx_seq() < required:
+                    raise ValueError(f"YuE2 requires at least {required} context positions per sequence; use n_ctx=0, kv_unified=True")
+                if any(value != GGMLType.GGML_TYPE_F16 for value in (llama.context_params.type_k, llama.context_params.type_v)):
+                    raise ValueError("YuE2 requires an F16 KV cache for both type_k and type_v")
+                guidance = ctypes.c_float(cfg_scale).value or (1.01 if voice is not None and voice.lower() == "off" else 1.0)
+                if guidance != 1.0 and (
+                    not llama._model.classifier_free_guidance() or
+                    llama._ctx.n_seq_max() < 2 or not llama.context_params.kv_unified
+                ):
+                    raise ValueError("YuE2 guidance requires a CFG-enabled backbone and Llama(n_seq_max=2, kv_unified=True); use cfg_scale=1 to disable guidance")
+            if is_drama:
                 if language is not None:
                     raise ValueError("Drama 3 determines language from text; omit language")
                 if voice is not None:
                     raise ValueError("Drama 3 uses speaker tags in text; omit voice")
-            if voice is not None and not (is_pocket or is_chatterbox):
-                raise ValueError("voice is supported only for Pocket TTS and Chatterbox")
-            if (is_pocket or is_chatterbox) and voice is None and speaker_reference is None and info.n_voices > 0:
+            has_voice_presets = is_pocket or is_chatterbox or is_zonos or is_phoneme_model
+            if voice is not None and not (has_voice_presets or is_yue2):
+                raise ValueError("voice is supported only for models with predefined voices or YuE2 planning")
+            if has_voice_presets and voice is None and speaker_reference is None and info.n_voices > 0:
                 name = mtmd.mtmd_gen_audio_voice_name(self.mtmd_ctx, 0)
                 if not name:
                     raise RuntimeError("TTS reports predefined voices but returned no default voice")
@@ -1272,12 +1471,12 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                     raise ValueError("Soprano uses a fixed voice and does not support speaker_reference")
                 if language is not None:
                     raise ValueError("Soprano uses English text; omit language")
-                if max_frames < 2:
+                if max_frames is not None and max_frames < 2:
                     raise ValueError("Soprano requires max_frames >= 2 for audio decoding")
 
-            with ExitStack() as cleanup:
+            with self._mtmd_lock, ExitStack() as rollback, ExitStack() as cleanup:
                 speaker = None
-                if voice is not None:
+                if voice is not None and not is_yue2:
                     speaker = mtmd.mtmd_gen_audio_get_voice(self.mtmd_ctx, voice.encode("utf-8"))
                     if not speaker:
                         raise ValueError(f"Unknown predefined voice: {voice}")
@@ -1288,8 +1487,11 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                         self.capabilities.audio_gen_spk_ref
                         if self.capabilities is not None else self.is_support_audio
                     )
-                    # The vendor capability helper currently omits Chatterbox.
-                    supports_reference = supports_reference or is_chatterbox
+                    # Native capability reporting omits these supported reference encoders.
+                    supports_reference = (
+                        supports_reference or is_chatterbox or is_zonos
+                        or ((is_voxcpm2 or is_drama) and self.is_support_audio)
+                    )
                     if not supports_reference:
                         raise ValueError("mmproj does not support reference audio input")
                     payload = speaker_reference if isinstance(speaker_reference, bytes) else self.load_media(os.fspath(speaker_reference), "audio")
@@ -1300,12 +1502,22 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                         raise ValueError("speaker_reference must contain audio")
 
                 if self._audio_ctx is None:
+                    # Bitmap cleanup runs before rollback. An active request still owns its projector.
+                    if not self._active_requests:
+                        rollback.callback(self._release_projector)
                     audio_ctx = mtmd.mtmd_helper_gen_audio_init(llama._ctx.ctx, self.mtmd_ctx)
                     if not audio_ctx:
-                        raise RuntimeError("Failed to initialize TTS helper")
+                        raise RuntimeError("Failed to initialize TTS helper; check model support and context capacity")
                     self._audio_ctx = audio_ctx
                     self._exit_stack.callback(mtmd.mtmd_helper_gen_audio_free, audio_ctx)
+                    rollback.pop_all()
 
+                frame_limit = max_frames
+                if frame_limit is None:
+                    frame_limit = mtmd.mtmd_helper_gen_audio_max_frames(self._audio_ctx)
+                    if frame_limit < 0:
+                        raise RuntimeError("TTS returned an invalid model frame limit")
+                    frame_limit = frame_limit or (2**31 - 1)
                 actual_seed = llama_cpp_lib.LLAMA_DEFAULT_SEED if seed is None else seed
                 sampler = None
                 if is_qwen or is_soprano or is_chatterbox:
@@ -1320,23 +1532,84 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                 cleanup.callback(llama.reset)
                 cleanup.callback(mtmd.mtmd_helper_gen_audio_reset, self._audio_ctx)
                 llama.reset()
+                if not raw_prompt and (is_zonos or is_yue2 or is_phoneme_model):
+                    text = self._render_tts_prompt(llama, text, language, voice, allow_phonemes=is_phoneme_model)
                 prompt = text.encode("utf-8")
                 inp = mtmd.mtmd_helper_gen_audio_inp(
                     stream=False, seq_id=0, prompt=prompt, prompt_len=len(prompt), speaker_ref=speaker,
+                    speaker_ref_text=speaker_ref_text.encode("utf-8") if speaker_ref_text is not None else None,
                     lang=language.encode("utf-8") if language is not None else None,
                     top_k=top_k, top_p=top_p, seed=actual_seed,
                     temp=-1.0 if temperature is None else temperature,
+                    speed=speed, loudness=loudness, cfg_scale=cfg_scale, flow_steps=flow_steps,
                     out_type=(mtmd.mtmd_helper_gen_audio_outtype.MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV
                               if response_format == "wav" else mtmd.mtmd_helper_gen_audio_outtype.MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM),
                 )
                 self._check_audio_result(llama, mtmd.mtmd_helper_gen_audio_set_input(self._audio_ctx, ctypes.byref(inp)), "set_input")
-                finish_reason = self._decode_audio(llama, n_batch, sampler, max_frames)
+                finish_reason = self._decode_audio(llama, n_batch, sampler, frame_limit)
                 return self._get_audio_output(llama, response_format, finish_reason)
         finally:
             self._request_lock.release()
 
 
+_QWEN3_ASR_TEXT_SEPARATOR = "<asr_text>"
+_QWEN3_ASR_LANGUAGE_PREFIX = "language "
+
+
+def _split_qwen3_asr_chunks(
+    chunks: Iterator[llama_types.ChatCompletionChunk],
+) -> Iterator[llama_types.ChatCompletionChunk]:
+    """Buffer the language header until its delimiter arrives or the text ends."""
+    pending = []
+    text = ""
+    for chunk in chunks:
+        choice = chunk["choices"][0]
+        piece = choice["delta"].get("content")
+        if not piece:
+            if choice["finish_reason"] is not None:
+                yield from pending
+                yield chunk
+                yield from chunks
+                return
+            if pending:
+                pending.append(chunk)
+            else:
+                yield chunk
+            continue
+
+        pending.append(chunk)
+        text += piece
+        if _QWEN3_ASR_LANGUAGE_PREFIX.startswith(text):
+            continue
+        if not text.startswith(_QWEN3_ASR_LANGUAGE_PREFIX):
+            yield from pending
+            yield from chunks
+            return
+
+        separator = text.find(_QWEN3_ASR_TEXT_SEPARATOR)
+        if separator < 0:
+            continue
+        transcript_start = separator + len(_QWEN3_ASR_TEXT_SEPARATOR)
+        # Keep chunk metadata and log probabilities associated with their tokens.
+        offset = 0
+        for buffered in pending:
+            delta = buffered["choices"][0]["delta"]
+            content = delta.pop("content", None) or ""
+            language = content[:max(0, separator - offset)]
+            transcript = content[max(0, transcript_start - offset):]
+            if language:
+                delta["reasoning_content"] = language
+            if transcript:
+                delta["content"] = transcript
+            offset += len(content)
+            yield buffered
+        yield from chunks
+        return
+    yield from pending
+
+
 class MTMDChatHandler(MTMDBaseHandler):
+    _uses_qwen3_asr_output = False
     DEFAULT_SYSTEM_MESSAGE: Optional[str] = (
 "You are an exceptionally capable, precise, and helpful multimodal AI assistant that excels at deeply understanding and richly describing images, charts, diagrams, text in images, scenes, and any visual content, "
 "while also answering every question accurately, clearly, and step-by-step when appropriate — always responding in the same language as the user's question, remaining polite, professional, and maximally helpful."
@@ -1407,6 +1680,7 @@ class MTMDChatHandler(MTMDBaseHandler):
         video_no_soundtrack: Optional[bool] = None,
         **kwargs
     ):
+        """Configure the chat template and initialize media cache identities."""
 
         super().__init__(
             mmproj_path=mmproj_path,
@@ -1455,6 +1729,7 @@ class MTMDChatHandler(MTMDBaseHandler):
         self._change_chat_template(self.chat_format)
 
     def _change_chat_template(self, new_template: str):
+        """Compile the Jinja template with the chat helper functions."""
         environment = ImmutableSandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True
@@ -1463,18 +1738,18 @@ class MTMDChatHandler(MTMDBaseHandler):
         environment.globals["strftime_now"] = Jinja2ChatFormatter.strftime_now
         self.chat_template = environment.from_string(new_template)
 
-    def _init_mtmd_context(self, llama_model: llama_core.Llama):
-        if self.mtmd_ctx is not None:
-            return
-
+    def _open_mtmd_context(self, llama_model: llama_core.Llama):
+        """Open the projector and store the model's BOS and EOS text for template rendering."""
         # Default detokenization hides control tokens; templates need their actual text.
         bos, eos = llama_model.token_bos(), llama_model.token_eos()
-        self.mtmd_bos_token = llama_model._model.token_get_text(bos) if bos != -1 else ""
-        self.mtmd_eos_token = llama_model._model.token_get_text(eos) if eos != -1 else ""
+        bos_text = llama_model._model.token_get_text(bos) if bos != -1 else ""
+        eos_text = llama_model._model.token_get_text(eos) if eos != -1 else ""
 
-        super()._init_mtmd_context(llama_model)
+        super()._open_mtmd_context(llama_model)
+        self.mtmd_bos_token, self.mtmd_eos_token = bos_text, eos_text
 
     def close(self) -> None:
+        """Clear chat template and cache state and release shared MTMD resources."""
         self.chat_format = None
         self.chat_template = None
         self.chat_template_override = None
@@ -1490,22 +1765,7 @@ class MTMDChatHandler(MTMDBaseHandler):
         keys: Tuple[str, ...],
         media_type: str,
     ) -> str:
-        """
-        Extract a media URL or data URI from a multimodal content item.
-
-        Different chat templates and client APIs may represent the same media
-        payload with slightly different keys. For example, an image may appear as
-        `image`, `image_url`, or a typed chunk with `{"type": "image", ...}`.
-        This helper checks the provided keys in order and returns the first usable
-        media payload.
-
-        Returns an empty string when none of the requested keys exist or when the
-        payload shape is unsupported. The caller is responsible for raising a
-        media-type-specific error when an empty value is not acceptable.
-        """
-        # Try keys in priority order. This lets callers prefer canonical fields
-        # such as "image" over compatibility aliases such as "image_url", while
-        # still accepting either representation.
+        """Read a URL or inline payload from the first matching key in priority order."""
         value = None
         for key in keys:
             if key in content:
@@ -1535,160 +1795,170 @@ class MTMDChatHandler(MTMDBaseHandler):
 
         return ""
 
+    def _media_kind(self, part: dict) -> Optional[str]:
+        """Recognize typed and key-only media parts, rejecting ambiguous inputs."""
+        part_type = part.get("type")
+        found = None
+        for kind, keys in (
+            ("image", ("image", "image_url")),
+            ("audio", ("audio", "audio_url", "input_audio")),
+            ("video", ("video", "video_url")),
+        ):
+            if part_type in keys or any(key in part for key in keys):
+                if found is not None:
+                    raise ValueError(f"{self.log_prefix}: content item contains multiple media types; "
+                                     "each content item must contain only one of image, audio, or video.")
+                found = kind
+        return found
+
+    def _media_item(self, part: dict, kind: str) -> Dict[str, str]:
+        """Validate projector support and extract the URL or inline data for one media part."""
+        if kind == "image" and not self.is_support_vision:
+            raise ValueError(f"{self.log_prefix}: This mmproj model instance does not support image inputs.")
+        if kind == "audio" and not self.is_support_audio:
+            raise ValueError(f"{self.log_prefix}: This mmproj model instance does not support audio inputs.")
+        if kind == "video" and not self.is_support_video:
+            raise ValueError(f"{self.log_prefix}: This libmtmd build does not support video inputs.")
+
+        if kind == "audio" and (part.get("type") == "input_audio" or "input_audio" in part):
+            audio = part.get("input_audio")
+            if isinstance(audio, dict) and "data" in audio:
+                if audio.get("format") not in ("wav", "mp3"):
+                    raise ValueError(f"{self.log_prefix}: input_audio.format must be either 'wav' or 'mp3'")
+                url = f"data:audio/{audio['format']};base64,{audio['data']}"
+            else:
+                url = audio if isinstance(audio, str) else ""
+        else:
+            url = self._get_media_url(part, (kind, kind + "_url"), kind)
+        if not url:
+            raise ValueError(f"{self.log_prefix}: missing {kind} url/data.")
+        return {"type": kind, "url": url}
+
+    # ASR string templates need the source parts even when a subclass rewrites the returned URLs.
+    _media_part_sources: ContextVar = ContextVar("mtmd_media_part_sources", default=None)
+
     def _get_media_items(
-        self,
-        messages: List[llama_types.ChatCompletionRequestMessage],
-    ) -> List[Dict[str, str]]:
-        """
-        Extract media payloads from chat messages in message/content order.
-
-        Supports OpenAI-style typed media chunks as well as template-friendly
-        variants used by multimodal chat templates, such as:
-        - {"type": "image_url", "image_url": {"url": "..."}}
-        - {"type": "image", "image": "..."}
-        - {"image": "..."}
-        - {"type": "audio_url", "audio_url": {"url": "..."}}
-        - {"type": "audio", "audio": "..."}
-        - {"type": "input_audio", "input_audio": {"data": "...", "format": "wav"}}
-        - {"type": "video_url", "video_url": {"url": "..."}}
-        - {"type": "video", "video": "..."}
-        - {"video": "..."}
-
-        The returned order must match the media placeholders emitted by the rendered
-        chat template as closely as possible.
-        """
-        media_items: List[Dict[str, str]] = []
-
-        for message in messages:
-            content_list = message.get("content")
-            if not isinstance(content_list, list):
-                continue
-
-            for content in content_list:
-                if not isinstance(content, dict):
-                    continue
-
-                content_type = content.get("type", "")
-
-                has_image = (
-                    content_type in ("image", "image_url")
-                    or "image" in content
-                    or "image_url" in content
-                )
-                has_audio = (
-                    content_type in ("audio", "audio_url", "input_audio")
-                    or "audio" in content
-                    or "audio_url" in content
-                    or "input_audio" in content
-                )
-                has_video = (
-                    content_type in ("video", "video_url")
-                    or "video" in content
-                    or "video_url" in content
-                )
-
-                media_kind_count = int(has_image) + int(has_audio) + int(has_video)
-                if media_kind_count > 1:
-                    raise ValueError(
-                        f"{self.log_prefix}: content item contains multiple media types; "
-                        "each content item must contain only one of image, audio, or video."
-                    )
-
-                # 1. Vision Processing
-                if has_image:
-                    if not self.is_support_vision:
-                        raise ValueError(
-                            f"{self.log_prefix}: This mmproj model instance does not support image inputs."
-                        )
-
-                    url = self._get_media_url(
-                        content,
-                        keys=("image", "image_url"),
-                        media_type="image",
-                    )
-                    if not url:
-                        raise ValueError(f"{self.log_prefix}: missing image url/data.")
-
-                    media_items.append({"url": url, "type": "image"})
-
-                # 2. Audio Processing
-                elif has_audio:
-                    if not self.is_support_audio:
-                        raise ValueError(
-                            f"{self.log_prefix}: This mmproj model instance does not support audio inputs."
-                        )
-
-                    if content_type == "input_audio" or "input_audio" in content:
-                        input_audio = content.get("input_audio", {})
-
-                        if isinstance(input_audio, dict) and "data" in input_audio:
-                            audio_data = input_audio.get("data", "")
-                            audio_format = input_audio.get("format", "")
-
-                            # Strictly align with llama.cpp.
-                            if audio_format not in ["wav", "mp3"]:
-                                raise ValueError(
-                                    f"{self.log_prefix}: input_audio.format must be either 'wav' or 'mp3'"
-                                )
-
-                            url = f"data:audio/{audio_format};base64,{audio_data}"
-                        else:
-                            url = input_audio if isinstance(input_audio, str) else ""
-                    else:
-                        url = self._get_media_url(
-                            content,
-                            keys=("audio", "audio_url"),
-                            media_type="audio",
-                        )
-
-                    if not url:
-                        raise ValueError(f"{self.log_prefix}: missing audio url/data.")
-
-                    media_items.append({"url": url, "type": "audio"})
-
-                # 3. Video Processing
-                elif has_video:
-                    if not self.is_support_video:
-                        raise ValueError(
-                            f"{self.log_prefix}: This libmtmd build does not support video inputs."
-                        )
-
-                    url = self._get_media_url(
-                        content,
-                        keys=("video", "video_url"),
-                        media_type="video",
-                    )
-                    if not url:
-                        raise ValueError(f"{self.log_prefix}: missing video url/data.")
-
-                    media_items.append({"url": url, "type": "video"})
-
-                # 4. Text & Unknown Types
-                elif content_type == "text" or "text" in content:
-                    continue
-                else:
-                    if self.verbose:
-                        print(
-                            f"{self.log_prefix}: ignored unknown content type '{content_type}'.",
-                            file=sys.stderr,
-                        )
-
-        return media_items
-
-    @staticmethod
-    def _has_video_input(messages: List[llama_types.ChatCompletionRequestMessage]) -> bool:
-        for message in messages:
+        self, messages: List[llama_types.ChatCompletionRequestMessage],
+    ) -> List[Dict[str, Any]]:
+        """Collect media in prompt order. Preserve _mtmd_source when copying ASR descriptors."""
+        media_items = []
+        capture = self._media_part_sources.get()
+        sources = capture[2] if capture and capture[0] is self else None
+        original_slots = None
+        if sources is not None and messages is not capture[1]:
+            # An override may pass a filtered list to super(). Locate reused parts by identity.
+            original_slots = {}
+            for index, message in enumerate(capture[1]):
+                content = message.get("content")
+                if isinstance(content, list):
+                    for offset, part in enumerate(content):
+                        key = id(part)
+                        original_slots[key] = (index, offset) if key not in original_slots else None
+        for index, message in enumerate(messages):
             content = message.get("content")
             if not isinstance(content, list):
                 continue
-            for item in content:
-                if isinstance(item, dict) and (
-                    item.get("type") in ("video", "video_url")
-                    or "video" in item
-                    or "video_url" in item
-                ):
-                    return True
-        return False
+            for offset, part in enumerate(content):
+                if not isinstance(part, dict):
+                    continue
+                kind = self._media_kind(part)
+                item = self._media_item(part, kind) if kind else None
+                if item is not None:
+                    if sources is not None:
+                        position = (index, offset) if original_slots is None else original_slots.get(id(part))
+                        if position is not None:
+                            sources[position] = item
+                            item = {**item, "_mtmd_source": position}
+                    media_items.append(item)
+                elif self.verbose and "text" not in part and part.get("type") != "text":
+                    print(f"{self.log_prefix}: ignored unknown content type '{part.get('type', '')}'.",
+                          file=sys.stderr)
+        return media_items
+
+    def _prepare_media_messages(self, messages, *, llama=None, flatten=False):
+        """Collect media through the subclass hook and prepare string content when needed."""
+        if not flatten:
+            return messages, self._get_media_items(messages)
+
+        sources = {}
+        token = self._media_part_sources.set((self, messages, sources))
+        try:
+            media_items = self._get_media_items(messages)
+        finally:
+            self._media_part_sources.reset(token)
+
+        # Keep source positions across URL rewrites, including copies made by overrides.
+        positions = set()
+        untracked = []
+        payloads = []
+        for item in media_items:
+            if "_mtmd_source" in item:
+                item = item.copy()
+                position = item.pop("_mtmd_source")
+                if (not isinstance(position, tuple) or len(position) != 2
+                        or not all(type(i) is int for i in position) or position in positions):
+                    raise ValueError("Each _mtmd_source must be a unique (message_index, part_index) pair.")
+                positions.add(position)
+            else:
+                untracked.append(item)
+            payloads.append(item)
+
+        prepared = list(messages)
+        string_parts = {}
+        known_slots = []
+        custom_slots = []
+        for index, message in enumerate(messages):
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            pieces = []
+            for offset, part in enumerate(content):
+                if not isinstance(part, dict):
+                    continue
+                position = (index, offset)
+                if position in positions:
+                    positions.remove(position)
+                    pieces.append(self.media_marker)
+                    continue
+                if position not in sources and ("text" in part or part.get("type") == "text"):
+                    pieces.append(part.get("text", ""))
+                    continue
+                if untracked:
+                    if position in sources:
+                        known_slots.append((pieces, len(pieces), sources[position]))
+                    else:
+                        custom_slots.append((pieces, len(pieces), part))
+                    pieces.append("")
+            string_parts[index] = pieces
+
+        if positions:
+            raise ValueError("_mtmd_source must identify an existing message content part.")
+        # Older collectors can return plain descriptors. Match their remaining slots as before.
+        if len(untracked) == len(known_slots):
+            slots = known_slots
+        elif len(untracked) == len(known_slots) + len(custom_slots):
+            slots = known_slots + custom_slots
+        else:
+            # A filtering override may retain only some of the original descriptors.
+            retained = Counter((item["type"], item["url"]) for item in untracked)
+            slots = []
+            for pieces, offset, source in known_slots:
+                key = (source["type"], source["url"])
+                if retained[key]:
+                    retained[key] -= 1
+                    slots.append((pieces, offset, source))
+            # A custom collector may return a URL from its own content key.
+            for pieces, offset, part in custom_slots:
+                values = [value.get("url") if isinstance(value, dict) else value for value in part.values()]
+                match = next((key for key, count in retained.items() if count and key[1] in values), None)
+                if match is not None:
+                    retained[match] -= 1
+                    slots.append((pieces, offset, part))
+        for pieces, offset, _ in slots:
+            pieces[offset] = self.media_marker
+        for index, pieces in string_parts.items():
+            prepared[index] = {**messages[index], "content": "".join(pieces)}
+        return prepared, payloads
 
     def _render_mtmd_prompt(
         self,
@@ -1760,6 +2030,10 @@ class MTMDChatHandler(MTMDBaseHandler):
         media_count = len(media_items)
 
         if marker_count != media_count:
+            asr_hint = ""
+            if marker_count < media_count and getattr(self, "_uses_qwen3_asr_output", False):
+                asr_hint = (" If _get_media_items() filters and rewrites ASR inputs, retain "
+                            "_mtmd_source from super() or supply (message_index, part_index).")
             raise ValueError(
                 f"{self.log_prefix}(_replace_media_placeholders): media marker mismatch\n"
                 f"- marker_count={marker_count}\n"
@@ -1767,7 +2041,7 @@ class MTMDChatHandler(MTMDBaseHandler):
                 f"- media_marker={media_marker!r}\n"
                 "Each media item must render to exactly one MTMD media marker. "
                 "Check whether the chat template rendered both a media tag and the "
-                "original URL/data URI, or failed to render a media placeholder."
+                f"original URL/data URI, or failed to render a media placeholder.{asr_hint}"
             )
 
         return text
@@ -1969,12 +2243,26 @@ class MTMDChatHandler(MTMDBaseHandler):
         return None
 
     def _save_media_checkpoint(self, llama, cache):
+        """Save sequence zero and its evaluated prompt prefix in the checkpoint cache."""
         return cache.save_checkpoint(llama.n_tokens, llama.input_ids[:llama.n_tokens].tolist(), seq_id=0)
 
-    def _process_mtmd_prompt(
+    def _process_mtmd_prompt(self, *args, **kwargs):
+        """Keep the handler open while preparing the multimodal prompt."""
+        # Decoders may call back into Python; reject reentrant close until video cleanup finishes.
+        with self._mtmd_lock:
+            if self._closed:
+                raise RuntimeError("MTMD handler is closed")
+            self._active_requests += 1
+            try:
+                return self._process_mtmd_prompt_impl(*args, **kwargs)
+            finally:
+                self._active_requests -= 1
+
+    def _process_mtmd_prompt_impl(
         self,
         llama: llama_core.Llama,
         messages: List[llama_types.ChatCompletionRequestMessage],
+        media_items: List[Dict[str, str]],
         functions: Optional[List[llama_types.ChatCompletionFunction]] = None,
         function_call: Optional[llama_types.ChatCompletionRequestFunctionCall] = None,
         tools: Optional[List[llama_types.ChatCompletionTool]] = None,
@@ -1982,11 +2270,9 @@ class MTMDChatHandler(MTMDBaseHandler):
         add_generation_prompt: bool = True,
     ) -> Tuple[List[int], List[tuple], Any, List[Any]]:
         """
-        Core multimodal preprocessing pipeline.
-        Converts raw chat messages into C++ MTMD chunk structures and a virtual token ledger.
-
-        Loads media concurrently within a request, assigns negative IDs for prefix
-        matching, and releases owned native resources if preprocessing fails.
+        Render prepared messages and tokenize their ordered media into native chunks.
+        Negative IDs track media positions for prefix matching. On failure, release
+        all chunks, bitmaps and video contexts allocated for the request.
 
         Returns:
             full_prompt_ids: Position ledger of text tokens and negative media IDs for prefix matching.
@@ -1994,14 +2280,7 @@ class MTMDChatHandler(MTMDBaseHandler):
             chunks: Allocated C++ mtmd_input_chunks pointer (must be freed by the caller).
             bitmap_cleanup: List of C++ bitmap pointers to be freed after evaluation.
         """
-        # 1. Inject the default system prompt when absent or empty.
-        system_prompt = next((msg["content"] for msg in messages if msg.get("role") == "system"), "")
-        if system_prompt == "" and self.DEFAULT_SYSTEM_MESSAGE is not None:
-            messages = [{"role": "system", "content": self.DEFAULT_SYSTEM_MESSAGE}] + messages
-
-        media_items = self._get_media_items(messages)
-
-        # 2. Render chat template and normalize media placeholders to MTMD markers.
+        # 1. Render the template and normalize its media placeholders.
         text = self._render_and_replace_media(
             messages=messages,
             media_items=media_items,
@@ -2020,14 +2299,13 @@ class MTMDChatHandler(MTMDBaseHandler):
                 file=sys.stderr,
             )
 
-        # 3. Pre-allocate bitmap array to guarantee chronological order during concurrent decoding
+        # 2. Decode media concurrently and store each bitmap at its input index.
         bitmaps = [None] * len(media_items)
         bitmap_cleanup = []
         video_cleanup = []
         chunks = None
 
         try:
-            # Concurrent Media Decoding
             import concurrent.futures
             from threading import Lock
             if media_items:
@@ -2035,6 +2313,7 @@ class MTMDChatHandler(MTMDBaseHandler):
                 cleanup_lock = Lock()
 
                 def _create_bitmap_func(idx: int, item: dict):
+                    """Decode one media item and return its bitmap with the original input index."""
                     # Each task loads and decodes one media item independently.
                     media_bytes = self.load_media(item["url"], item["type"])
                     bitmap, video_ctx = self._create_bitmap_from_bytes(media_bytes)
@@ -2069,7 +2348,7 @@ class MTMDChatHandler(MTMDBaseHandler):
                 # Text-only requests have no media bitmaps.
                 bitmaps = []
 
-            # 4. Tokenize text and media into native chunks.
+            # 3. Tokenize the rendered text and ordered bitmaps into native chunks.
             chunks = self._mtmd_tokenize(
                 llama=llama,
                 text=text,
@@ -2080,7 +2359,7 @@ class MTMDChatHandler(MTMDBaseHandler):
             # Video helper contexts only need to stay alive until mtmd_tokenize() completes.
             self._free_mtmd_resources(videos=video_cleanup)
 
-            # 5. Virtual Token Ledger Construction
+            # 4. Record chunk spans and position IDs for prefix matching.
             full_prompt_ids = []
             chunk_token_spans = []
             current_idx = 0
@@ -2098,7 +2377,7 @@ class MTMDChatHandler(MTMDBaseHandler):
                 os.path.realpath(self.mmproj_path), projector_stat.st_size, projector_stat.st_mtime_ns,
                 self.image_min_tokens, self.image_max_tokens,
                 float(video_params.fps_target), int(video_params.timestamp_interval_ms),
-                bool(video_params.no_soundtrack),
+                bool(video_params.no_soundtrack), self._video_decoder_cache_key,
             )
 
             for i in range(n_chunks):
@@ -2204,14 +2483,23 @@ class MTMDChatHandler(MTMDBaseHandler):
         llama_types.CreateChatCompletionResponse,
         Iterator[llama_types.CreateChatCompletionStreamResponse],
     ]:
-        # 1. Initialize mtmd context
+        """Prefill the multimodal prompt and return a chat completion or streamed chunks."""
+        # 1. Open the projector or verify its existing model binding.
         self._init_mtmd_context(llama)
         assert self.mtmd_ctx is not None
 
-        # 2. Concurrent Preprocessing & Ledger Construction
+        # 2. Apply the default system prompt and collect media in message order.
+        system_prompt = next((msg["content"] for msg in messages if msg.get("role") == "system"), "")
+        if system_prompt == "" and self.DEFAULT_SYSTEM_MESSAGE is not None:
+            messages = [{"role": "system", "content": self.DEFAULT_SYSTEM_MESSAGE}] + messages
+
+        messages, media_items = self._prepare_media_messages(messages, llama=llama)
+
+        # 3. Build native chunks and the position IDs used for cache matching.
         full_prompt_ids, chunk_token_spans, chunks, bitmap_cleanup = self._process_mtmd_prompt(
             llama=llama,
             messages=messages,
+            media_items=media_items,
             functions=functions,
             function_call=function_call,
             tools=tools,
@@ -2245,8 +2533,7 @@ class MTMDChatHandler(MTMDBaseHandler):
             llama._prefilled_prompt = None
             llama._restored_logits = None
 
-            # 3. KV Cache Synchronization & State Rollback
-            # Subclasses must preserve input_ids; this base path owns cache rollback/reset.
+            # 4. Match the cached prefix and roll back any divergent suffix.
             current_history = llama.input_ids[:llama.n_tokens].tolist()
             # Re-evaluate the final prompt position to obtain fresh generation logits.
             longest_prefix = llama.longest_token_prefix(current_history, full_prompt_ids[:-1], self.verbose)
@@ -2293,10 +2580,8 @@ class MTMDChatHandler(MTMDBaseHandler):
 
             n_past = llama.n_tokens
 
-            # MTMD evaluates prompt chunks before create_completion() starts
-            # its own timing interval. Settle any earlier asynchronous work and
-            # measure this prefill phase separately so that the completion reset
-            # cannot discard or misattribute its context timings.
+            # 5. Evaluate the uncached prompt. Track prefill time separately because
+            # create_completion() starts its own timing interval.
             perf_enabled = not llama.context_params.no_perf
             has_prompt_work = any(
                 end_idx > n_past
@@ -2400,6 +2685,7 @@ class MTMDChatHandler(MTMDBaseHandler):
 
                             @self._mtmd_cpp.mtmd_helper_post_decode_callback
                             def post_decode(batch, user_data):
+                                """Forward each decoded media batch to the speculative engine."""
                                 # ctypes cannot propagate exceptions across C.
                                 # Abort native batching and re-raise after return.
                                 try:
@@ -2425,7 +2711,7 @@ class MTMDChatHandler(MTMDBaseHandler):
                             f"(start_pos={n_past}, media_tokens={chunk_n_tokens}, "
                             f"n_ctx_seq={llama.n_ctx_seq()}, n_batch={llama.n_batch})."
                         )
-                        if self._has_video_input(messages):
+                        if any(item["type"] == "video" for item in media_items):
                             message += (
                                 " Video expands into image batches that can fill the "
                                 "model's context. If the native log reports 'failed to "
@@ -2495,7 +2781,7 @@ class MTMDChatHandler(MTMDBaseHandler):
             # Generation no longer needs these resources once prompt evaluation ends.
             self._free_mtmd_resources(chunks, bitmap_cleanup)
 
-        # Configure response formatting and tool selection.
+        # 6. Configure response formatting and tools, then generate the chat response.
         if response_format is not None and response_format["type"] == "json_object":
             grammar = _grammar_for_response_format(response_format)
 
@@ -2592,7 +2878,17 @@ class MTMDChatHandler(MTMDBaseHandler):
             return _convert_completion_to_chat_function(
                 tool_name, completion_or_chunks, stream
             )
-        return _convert_completion_to_chat(completion_or_chunks, stream=stream)
+        result = _convert_completion_to_chat(completion_or_chunks, stream=stream)
+        if self._uses_qwen3_asr_output:
+            if stream:
+                return _split_qwen3_asr_chunks(cast(Iterator[llama_types.ChatCompletionChunk], result))
+            message = cast(llama_types.CreateChatCompletionResponse, result)["choices"][0]["message"]
+            text = message["content"] or ""
+            language, separator, transcript = text.partition(_QWEN3_ASR_TEXT_SEPARATOR)
+            if separator and language.startswith(_QWEN3_ASR_LANGUAGE_PREFIX):
+                message["reasoning_content"] = language
+                message["content"] = transcript
+        return result
 
 # Generic template-driven MTMD handler.
 class GenericMTMDChatHandler(MTMDChatHandler):
@@ -2641,6 +2937,7 @@ class GenericMTMDChatHandler(MTMDChatHandler):
         chat_template_name: Optional[str] = None,
         **kwargs
     ) -> None:
+        """Configure template selection and initialize the media checkpoint cache state."""
         self._qwen_vision_template = False
         self._normalize_vision_wrappers = False
         # One native prefix snapshot, separate from the negative media ID mappings.
@@ -2668,6 +2965,7 @@ class GenericMTMDChatHandler(MTMDChatHandler):
         )
 
     def _resolve_chat_format(self, llama: llama_core.Llama) -> str:
+        """Select an explicit template, a model template, or the built-in fallback."""
         # Highest priority: use the template explicitly provided by the caller.
         if self.chat_format is not None:
             return self.chat_format
@@ -2755,13 +3053,39 @@ class GenericMTMDChatHandler(MTMDChatHandler):
 
         self._template_initialized = True
 
-        architecture = getattr(llama, "metadata", {}).get("general.architecture", "")
+        metadata = getattr(llama, "metadata", {})
+        self._uses_qwen3_asr_output = (
+            _QWEN3_ASR_TEXT_SEPARATOR in self.chat_format
+            or metadata.get("general.basename", "").lower() == "qwen3-asr"
+        )
+        architecture = metadata.get("general.architecture", "")
         self._qwen_vision_template = architecture.startswith("qwen") and "<|vision_start|>" in self.chat_format
         self._normalize_vision_wrappers = (
             self._qwen_vision_template or architecture == "lfm3"
         ) and "<|vision_start|>" in self.chat_format
 
+    def _prepare_media_messages(self, messages, *, llama=None):
+        """Collect media and adapt message content and ASR history to the selected template."""
+        if llama is not None:
+            self._ensure_chat_template(llama)
+            if self.verbose:
+                print(f"{self.log_prefix} - Start processing", file=sys.stderr)
+        chat_format = self.chat_format or ""
+        flatten = self._uses_qwen3_asr_output and (
+            "message.content +" in chat_format or "message['content'] +" in chat_format
+        )
+        prepared, media_items = super()._prepare_media_messages(messages, flatten=flatten)
+        if flatten and _QWEN3_ASR_TEXT_SEPARATOR not in chat_format:
+            # Older ASR templates need the language header folded back into assistant history.
+            for index, message in enumerate(prepared):
+                language = message.get("reasoning_content")
+                if message["role"] == "assistant" and language:
+                    transcript = message.get("content") or ""
+                    prepared[index] = {**message, "content": language + _QWEN3_ASR_TEXT_SEPARATOR + transcript}
+        return prepared, media_items
+
     def _replace_media_placeholders(self, text, media_items):
+        """Normalize media markers and remove vision boundaries supplied by MTMD."""
         text = super()._replace_media_placeholders(text, media_items)
         if self._normalize_vision_wrappers:
             # MTMD owns Qwen/LFM3 image boundaries and LFM3's outer video boundary.
@@ -2770,6 +3094,7 @@ class GenericMTMDChatHandler(MTMDChatHandler):
         return text
 
     def _get_media_checkpoint_cache(self, llama):
+        """Select host or device storage for the current context's media prefix checkpoint."""
         manager = llama._hybrid_cache_mgr
         if not self._qwen_vision_template or not llama.is_hybrid or manager is None or manager.max_checkpoints <= 0:
             if self._media_checkpoint_cache is not None:
@@ -2805,6 +3130,7 @@ class GenericMTMDChatHandler(MTMDChatHandler):
         return cache
 
     def _save_media_checkpoint(self, llama, cache):
+        """Save the media prefix and retry on the host if device export fails."""
         saved = super()._save_media_checkpoint(llama, cache)
         if not saved and cache.on_device:
             # A failed device export leaves the live sequence available for a
@@ -2815,21 +3141,12 @@ class GenericMTMDChatHandler(MTMDChatHandler):
         return saved
 
     def close(self):
+        """Release the media checkpoint cache before closing the chat handler."""
         if self._media_checkpoint_cache is not None:
             self._media_checkpoint_cache.close()
             self._media_checkpoint_cache = None
         super().close()
 
-    def __call__(self, **kwargs):
-        llama = kwargs["llama"]
-
-        self._ensure_chat_template(llama)
-
-        if self.verbose:
-            print(f"{self.log_prefix} - Start processing", file=sys.stderr)
-
-        # Use parent implementation
-        return super().__call__(**kwargs)
 
 class Llava15ChatHandler(MTMDChatHandler):
     CHAT_FORMAT = (
@@ -3267,6 +3584,7 @@ class MiniCPMv45ChatHandler(MTMDChatHandler):
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Generate a MiniCPM-V 4.5 response with the configured thinking mode and stop tokens."""
         # Inject thinking control flag into the template
         self.extra_template_arguments["enable_thinking"] = self.enable_thinking
 
@@ -3464,12 +3782,13 @@ class MiniCPMV46ChatHandler(MTMDChatHandler):
 
         Args:
             enable_thinking (bool): Controls whether to open a `<think>` block for reasoning.
-                                    Defaults to False as per the standard template logic.
+                                    Defaults to True in this handler.
         """
         self.enable_thinking = enable_thinking
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Apply MiniCPM-V 4.6 thinking and stop settings to the chat request."""
         # Inject the thinking variable into the Jinja environment
         self.extra_template_arguments["enable_thinking"] = self.enable_thinking
 
@@ -4008,6 +4327,7 @@ class Gemma4ChatHandler(MTMDChatHandler):
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Generate a Gemma 4 response using its thinking setting and stop tokens."""
         # Inject the thinking variable into the Jinja environment
         self.extra_template_arguments["enable_thinking"] = self.enable_thinking
 
@@ -4067,6 +4387,7 @@ class GLM41VChatHandler(MTMDChatHandler):
     )
 
     def __call__(self, **kwargs):
+        """Apply GLM-4.1V end-of-answer and role stop tokens before generation."""
         self.extra_template_arguments["GLM41V_EOS_TOKEN"] = self.GLM41V_EOS_TOKEN
         # https://huggingface.co/zai-org/GLM-4.1V-9B-Thinking/blob/main/generation_config.json
         stop_tokens = [self.GLM41V_EOS_TOKEN, "<|user|>", "<|observation|>", "</answer>"] # Stop token patch
@@ -4142,7 +4463,7 @@ class GLM46VChatHandler(MTMDChatHandler):
 
     def __init__(self, enable_thinking: bool = True, **kwargs):
         """
-        GLM-4.6V Handler
+        Configure the GLM-4.6V thinking mode.
         Parameters:
         - enable_thinking (bool): Whether to enable the model's think process. The default is True.
         """
@@ -4150,6 +4471,7 @@ class GLM46VChatHandler(MTMDChatHandler):
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Apply GLM-4.6V thinking and stop settings before generation."""
         self.extra_template_arguments["enable_thinking"] = self.enable_thinking
         self.extra_template_arguments["GLM46V_EOS_TOKEN"] = self.GLM46V_EOS_TOKEN
 
@@ -4209,7 +4531,7 @@ class GraniteDoclingChatHandler(MTMDChatHandler):
 
     def __init__(self, controls: dict = None, **kwargs):
         """
-        Granite-Docling Handler
+        Configure document controls for the Granite-Docling template.
         Args:
             controls (dict, optional): Operational parameters passed to the assistant role.
 
@@ -4221,6 +4543,7 @@ class GraniteDoclingChatHandler(MTMDChatHandler):
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Apply document controls and the Granite-Docling stop token to the request."""
         # Inject controls into the template environment
         self.extra_template_arguments["controls"] = self.controls
         self.DEFAULT_SYSTEM_MESSAGE = None
@@ -4266,7 +4589,7 @@ class LFM2VLChatHandler(MTMDChatHandler):
 
     def __init__(self, image_min_tokens: int = -1, image_max_tokens: int = -1, **kwargs):
         """
-        LFM2-VL Handler
+        Configure image-token limits for the LFM2-VL projector.
         LiquidAI officially recommends configuring LFM2-VL with the following Vision parameters: min_image_tokens=64, max_image_tokens=256
         """
         self.image_min_tokens = image_min_tokens
@@ -4274,6 +4597,7 @@ class LFM2VLChatHandler(MTMDChatHandler):
         super().__init__(image_min_tokens=self.image_min_tokens, image_max_tokens=self.image_max_tokens, **kwargs)
 
     def __call__(self, **kwargs):
+        """Run the multimodal request with the LFM2-VL template."""
 
         if self.verbose:
             print(f"{self.log_prefix} - Start processing")
@@ -4359,11 +4683,13 @@ class LFM25VLChatHandler(MTMDChatHandler):
     )
 
     def __init__(self, keep_past_thinking: bool = False, **kwargs):
+        """Configure whether LFM2.5-VL keeps prior thinking in the prompt."""
         self.keep_past_thinking = keep_past_thinking
         super().__init__(**kwargs)
 
 
     def __call__(self, **kwargs):
+        """Apply LFM2.5-VL image-token limits and thinking-history settings."""
         if self.image_min_tokens > 256:
             if self.verbose:
                 print(f"{self.log_prefix}: For LFM2.5-VL, using values higher than 256 for `image_min_tokens` could cause errors. Please reset it to between 64 and 256.")
@@ -4463,6 +4789,7 @@ class PaddleOCRChatHandler(MTMDChatHandler):
         image_max_tokens: int = -1,
         **kwargs
     ):
+        """Configure the image-token limits for PaddleOCR requests."""
         self.image_min_tokens = image_min_tokens
         self.image_max_tokens = image_max_tokens
         super().__init__(
@@ -4472,6 +4799,7 @@ class PaddleOCRChatHandler(MTMDChatHandler):
         )
 
     def __call__(self, **kwargs):
+        """Generate an OCR response using the PaddleOCR end token."""
         # Set the specific stop token defined in the PaddleOCR template
         kwargs['stop'] = [self.PADDLEOCR_EOS_TOKEN]
 
@@ -4519,6 +4847,7 @@ class Qwen25VLChatHandler(MTMDChatHandler):
     )
 
     def __call__(self, **kwargs):
+        """Generate a Qwen2.5-VL response with its end and padding stop tokens."""
         kwargs['stop'] = [self.QWEN25_VL_EOS_TOKEN, self.QWEN25_VL_PAD_TOKEN]
 
         if self.verbose:
@@ -4534,8 +4863,8 @@ class Qwen3ASRChatHandler(MTMDChatHandler):
     Features:
     - Highly specialized for Speech-to-Text tasks.
     - Aggregates all system text into a single cohesive system block.
-    - Drops user text entirely, extracting ONLY audio data into a unified user turn.
-    - Wraps audio with <|audio_start|><|audio_pad|>[DATA]<|audio_end|>.
+    - Groups consecutive user audio in one turn and preserves assistant transcripts.
+    - Leaves audio boundaries to MTMD.
     - Integrated MTMD-style URL and Base64 injection for input_audio and audio_url.
     """
 
@@ -4552,6 +4881,7 @@ class Qwen3ASRChatHandler(MTMDChatHandler):
     QWEN3_ASR_AUDIO_BOS_TOKEN = "<|audio_start|>"
     QWEN3_ASR_AUDIO_PAD_TOKEN = "<|audio_pad|>"
     QWEN3_ASR_AUDIO_EOS_TOKEN = "<|audio_end|>"
+    _uses_qwen3_asr_output = True
 
     CHAT_FORMAT = (
         "{%- set ns = namespace(system_text='') -%}\n"
@@ -4569,9 +4899,21 @@ class Qwen3ASRChatHandler(MTMDChatHandler):
         "    {%- endif -%}\n"
         "{%- endfor -%}\n"
         "\n"
-        "{%- set ns2 = namespace(audio_tokens='') -%}\n"
+        "{{- '<|im_start|>system\\n' + (ns.system_text if ns.system_text is string else '') + '<|im_end|>\\n' -}}\n"
+        "{%- set ns2 = namespace(audio_tokens='', has_history=false) -%}\n"
         "{%- for m in messages -%}\n"
-        "    {%- if m.content is not string -%}\n"
+        "    {%- if m.role == 'assistant' -%}\n"
+        "        {%- if ns2.audio_tokens -%}\n"
+        "            {{- '<|im_start|>user\\n' + ns2.audio_tokens + '<|im_end|>\\n' -}}\n"
+        "            {%- set ns2.audio_tokens = '' -%}\n"
+        "        {%- endif -%}\n"
+        "        {{- '<|im_start|>assistant\\n' -}}\n"
+        "        {%- if m.reasoning_content is defined and m.reasoning_content -%}\n"
+        "            {{- m.reasoning_content + '<asr_text>' -}}\n"
+        "        {%- endif -%}\n"
+        "        {{- (m.content or '') + '<|im_end|>\\n' -}}\n"
+        "        {%- set ns2.has_history = true -%}\n"
+        "    {%- elif m.role == 'user' and m.content is iterable and m.content is not string -%}\n"
         "        {%- for c in m.content -%}\n"
         "            {%- if c.type == 'audio' or ('audio' in c) or ('audio_url' in c) or c.type == 'input_audio' -%}\n"
         "                {#- MTMD Audio Injection -#}\n"
@@ -4580,24 +4922,29 @@ class Qwen3ASRChatHandler(MTMDChatHandler):
         "                    {%- set audio_val = c.audio_url if c.audio_url is string else c.audio_url.url -%}\n"
         "                {%- elif c.type == 'input_audio' or 'input_audio' in c -%}\n"
         "                    {%- set audio_val = c.input_audio if c.input_audio is string else ('data:audio/' + c.input_audio.format + ';base64,' + c.input_audio.data) -%}\n"
+        "                {%- elif c.type == 'audio' or 'audio' in c -%}\n"
+        "                    {%- set audio_val = c.audio if c.audio is string else c.audio.url -%}\n"
         "                {%- endif -%}\n"
-        "                {%- set ns2.audio_tokens = ns2.audio_tokens + '<|audio_start|><|audio_pad|>' + audio_val + '<|audio_end|>' -%}\n"
+        "                {%- set ns2.audio_tokens = ns2.audio_tokens + audio_val -%}\n"
         "            {%- endif -%}\n"
         "        {%- endfor -%}\n"
         "    {%- endif -%}\n"
         "{%- endfor -%}\n"
         "\n"
-        "{{- '<|im_start|>system\\n' + (ns.system_text if ns.system_text is string else '') + '<|im_end|>\\n' -}}\n"
-        "{{- '<|im_start|>user\\n' + ns2.audio_tokens + '<|im_end|>\\n' -}}\n"
+        "{%- if ns2.audio_tokens or not ns2.has_history -%}\n"
+        "    {{- '<|im_start|>user\\n' + ns2.audio_tokens + '<|im_end|>\\n' -}}\n"
+        "{%- endif -%}\n"
         "{%- if add_generation_prompt -%}\n"
         "    {{- '<|im_start|>assistant\\n' -}}\n"
         "{%- endif -%}\n"
     )
 
     def __init__(self, **kwargs):
+        """Initialize the Qwen3-ASR handler with its transcription template."""
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Transcribe audio with the Qwen3-ASR template and audio stop markers."""
         # Stop on the ASR audio padding and end markers.
         kwargs['stop'] = [self.QWEN3_ASR_AUDIO_PAD_TOKEN, self.QWEN3_ASR_AUDIO_EOS_TOKEN]
 
@@ -4776,6 +5123,8 @@ class Qwen3VLChatHandler(MTMDChatHandler):
         **kwargs,
     ):
         """
+        Configure reasoning and vision labels for the Qwen3-VL template.
+
         Parameters:
         - force_reasoning (bool):
             - True: Force the reasoning in the model by adding <think> to the chat template.
@@ -4790,6 +5139,7 @@ class Qwen3VLChatHandler(MTMDChatHandler):
         self.extra_template_arguments["add_vision_id"] = add_vision_id
 
     def __call__(self, **kwargs):
+        """Generate a Qwen3-VL response using its configured template and stop tokens."""
         kwargs['stop'] = [self.QWEN3_VL_EOS_TOKEN, self.QWEN3_VL_PAD_TOKEN]
 
         if self.verbose:
@@ -4974,6 +5324,8 @@ class Qwen35ChatHandler(MTMDChatHandler):
         **kwargs,
     ):
         """
+        Configure vision labels and thinking history for the Qwen3.5-family template.
+
         Parameters:
         - add_vision_id (bool):
             - True (default): Count all the images. Recommended for multi-image.
@@ -4993,6 +5345,7 @@ class Qwen35ChatHandler(MTMDChatHandler):
         self.extra_template_arguments["preserve_thinking"] = preserve_thinking
 
     def __call__(self, **kwargs):
+        """Run the Qwen3.5-family chat template with the configured thinking settings."""
         if self.verbose:
             print(f"{self.log_prefix}(enable_thinking={self.enable_thinking}, preserve_thinking={self.preserve_thinking}) - Start processing")
 
@@ -5125,6 +5478,7 @@ class Step3VLChatHandler(MTMDChatHandler):
         super().__init__(**kwargs)
 
     def __call__(self, **kwargs):
+        """Apply Step3-VL thinking and stop settings to the chat request."""
         # Pass thinking toggle into Jinja
         self.extra_template_arguments["enable_thinking"] = self.enable_thinking
 

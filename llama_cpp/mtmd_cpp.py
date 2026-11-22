@@ -89,18 +89,22 @@ class mtmd_video_template(enum.IntEnum):
     MTMD_VIDEO_TEMPLATE_LFM3_OMNI = 2
     MTMD_VIDEO_TEMPLATE_QWEN3VL = 3
 
-# // position indexing for decoder model
+# // Internal position indexing for decoder models (tools/mtmd/mtmd.cpp).
 # enum mtmd_pos_type {
 #     MTMD_POS_TYPE_NORMAL,    // number of positions equals to number of tokens
 #     MTMD_POS_TYPE_MROPE,     // qwen-vl mrope style, each image takes max(t,h,w) position indexes
 #     MTMD_POS_TYPE_HUNYUANVL, // HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
+#     MTMD_POS_TYPE_SENSENOVA_U1, // U1 uses zero-based H/W and one temporal position per image
+#     MTMD_POS_TYPE_CANVAS,    // MiniCPM-V 4.7: overview + slices sharing one 2D canvas
 #     MTMD_POS_TYPE_COUNT,     // for validation
 # };
 class mtmd_pos_type(enum.IntEnum):
     MTMD_POS_TYPE_NORMAL    = 0  # number of positions equals to number of tokens
     MTMD_POS_TYPE_MROPE     = 1  # qwen-vl mrope style, each image takes max(t,h,w) position indexes
     MTMD_POS_TYPE_HUNYUANVL = 2  # HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
-    MTMD_POS_TYPE_COUNT     = 3  # for validation
+    MTMD_POS_TYPE_SENSENOVA_U1 = 3
+    MTMD_POS_TYPE_CANVAS    = 4
+    MTMD_POS_TYPE_COUNT     = 5  # for validation
 
 # // opaque types
 
@@ -541,6 +545,13 @@ def mtmd_bitmap_set_is_video(bitmap: mtmd_bitmap_p, is_video: bool, /) -> None:
     Lazy videos receive model-specific begin/end tokens and group their
     expanded audio chunks into one soundtrack for LFM3-Omni.
     """
+    ...
+
+
+# MTMD_API void mtmd_bitmap_set_transcript(mtmd_bitmap * bitmap, const char * transcript);
+@ctypes_function_mtmd("mtmd_bitmap_set_transcript", [mtmd_bitmap_p_ctypes, c_char_p], None)
+def mtmd_bitmap_set_transcript(bitmap: mtmd_bitmap_p, transcript: Optional[bytes], /) -> None:
+    """Copy the reference transcript onto a bitmap, or clear it with None."""
     ...
 
 
@@ -1350,6 +1361,14 @@ def mtmd_audio_stream_get_n_rows_flushed(stream: mtmd_audio_stream_p) -> int:
 #     MTMD_GEN_AUDIO_TYPE_LFM3A,
 #     MTMD_GEN_AUDIO_TYPE_CHATTERBOX,
 #     MTMD_GEN_AUDIO_TYPE_DRAMA3,
+#     MTMD_GEN_AUDIO_TYPE_ZONOS3,
+#     MTMD_GEN_AUDIO_TYPE_YUE2,
+#     MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3,
+#     MTMD_GEN_AUDIO_TYPE_FISH_S2,
+#     MTMD_GEN_AUDIO_TYPE_MOSHI,
+#     MTMD_GEN_AUDIO_TYPE_KOKORO,
+#     MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
+#     MTMD_GEN_AUDIO_TYPE_VOXCPM2,
 # };
 class mtmd_gen_audio_type(enum.IntEnum):
     """Generated audio pipeline type."""
@@ -1360,10 +1379,19 @@ class mtmd_gen_audio_type(enum.IntEnum):
     MTMD_GEN_AUDIO_TYPE_LFM3A     = 4
     MTMD_GEN_AUDIO_TYPE_CHATTERBOX = 5
     MTMD_GEN_AUDIO_TYPE_DRAMA3    = 6
+    MTMD_GEN_AUDIO_TYPE_ZONOS3    = 7
+    MTMD_GEN_AUDIO_TYPE_YUE2      = 8
+    MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3 = 9
+    MTMD_GEN_AUDIO_TYPE_FISH_S2   = 10
+    MTMD_GEN_AUDIO_TYPE_MOSHI     = 11
+    MTMD_GEN_AUDIO_TYPE_KOKORO    = 12
+    MTMD_GEN_AUDIO_TYPE_TINY_VOCA = 13
+    MTMD_GEN_AUDIO_TYPE_VOXCPM2   = 14
 
 # struct mtmd_gen_audio_info {
 #     enum mtmd_gen_audio_type type;
 #     int32_t sample_rate; // in Hz, for example 24000 for qwen3tts
+#     int32_t n_channels;  // 1 = mono, 2 = stereo (audio is interleaved)
 #     const char * model_variant; // name of the weight variant, can be nullptr if not applicable
 #     int32_t n_voices; // predefined voices
 # };
@@ -1373,6 +1401,7 @@ class mtmd_gen_audio_info(Structure):
     _fields_ = [
         ("type", c_int),
         ("sample_rate", c_int32),
+        ("n_channels", c_int32),
         ("model_variant", c_char_p),
         ("n_voices", c_int32),
     ]
@@ -1380,6 +1409,7 @@ class mtmd_gen_audio_info(Structure):
     if TYPE_CHECKING:
         type: int
         sample_rate: int
+        n_channels: int
         model_variant: Optional[bytes]
         n_voices: int
 
@@ -1407,7 +1437,14 @@ def mtmd_gen_audio_read_tensor(ctx: mtmd_context_p, name: bytes, out, n_max: int
 
 @ctypes_function_mtmd("mtmd_gen_audio_voice_name", [mtmd_context_p_ctypes, c_int32], c_char_p)
 def mtmd_gen_audio_voice_name(ctx: mtmd_context_p, index: int) -> Optional[bytes]:
-    """Return the borrowed name of a predefined voice, or None."""
+    """Return the borrowed voice name, or None; index 0 is the default voice."""
+    ...
+
+
+# MTMD_API int32_t mtmd_gen_audio_g2p(const mtmd_context * ctx, const char * word, char * buf, size_t buf_size);
+@ctypes_function_mtmd("mtmd_gen_audio_g2p", [mtmd_context_p_ctypes, c_char_p, c_char_p, c_size_t], c_int32)
+def mtmd_gen_audio_g2p(ctx: mtmd_context_p, word: bytes, buf, buf_size: int) -> int:
+    """Write NUL-terminated phonemes. Return byte length, 0 if unavailable, or -1 if too small."""
     ...
 
 
@@ -1440,6 +1477,8 @@ class mtmd_gen_process_type(enum.IntEnum):
 
 #     // for MTMD_GEN_PROCESS_TYPE_GEN_CODE
 #     int32_t code0;  // the sampled codebook 0 entry from backbone
+#     // Moshi GEN_CODE takes the sampled text token in code0. Supplying all
+#     // frame codes builds only the backbone embedding.
 #     float * embd;   // the hidden state from backbone, must have n_text_embd elements
 #     int32_t top_k;
 #     float   top_p;
@@ -1453,6 +1492,16 @@ class mtmd_gen_process_type(enum.IntEnum):
 #     size_t    n_codes;
 #     const float * feats;
 #     size_t        n_feats;
+#     float speed; // Kokoro speaking speed, default 1.0
+#     // VoxCPM2 GEN_CODE: embd holds backbone hidden rows; feats holds input
+#     // rows for audio or NULL for text. code0 >= 0 generates the next frame.
+#     // code0 < 0 reads n_codes prompt rows (1 if 0), all text or all audio.
+#     // YuE2 GEN_CODE: serialized backbone sequence state and position count
+#     const uint8_t * backbone_state;
+#     size_t          backbone_state_size;
+#     int32_t         backbone_n_past;
+#     int32_t n_steps; // flow-matching steps; <= 0 uses the model default (VoxCPM2: 10)
+#     float cfg_scale; // classifier-free guidance; <= 0 uses the model default (VoxCPM2: 2.0)
 # };
 class mtmd_gen_inp(Structure):
     """Audio generation input."""
@@ -1472,6 +1521,12 @@ class mtmd_gen_inp(Structure):
         ("n_codes", c_size_t),
         ("feats", POINTER(c_float)),
         ("n_feats", c_size_t),
+        ("speed", c_float),
+        ("backbone_state", POINTER(c_uint8)),
+        ("backbone_state_size", c_size_t),
+        ("backbone_n_past", c_int32),
+        ("n_steps", c_int32),
+        ("cfg_scale", c_float),
     ]
 
     if TYPE_CHECKING:
@@ -1489,6 +1544,12 @@ class mtmd_gen_inp(Structure):
         n_codes: int
         feats: POINTER[c_float]
         n_feats: int
+        speed: float
+        backbone_state: POINTER[c_uint8]
+        backbone_state_size: int
+        backbone_n_past: int
+        n_steps: int
+        cfg_scale: float
 
 # struct mtmd_gen_out {
 #     // note: output memory is owned by the state, valid until the next process() call with this state
@@ -1502,12 +1563,13 @@ class mtmd_gen_inp(Structure):
 #     bool is_eos; // only set by pipelines having the EOS head inside mmproj
 #     // for MTMD_GEN_PROCESS_TYPE_GEN_WAV
 #     const float * audio;
-#     size_t        n_samples;
+#     size_t        n_samples; // total over all channels
 # };
 class mtmd_gen_out(Structure):
     """Audio generation output.
     Memory is owned by mtmd_gen_state and valid until
     the next mtmd_gen_audio_process() call with this state, or state destruction.
+    Audio is interleaved; n_samples counts samples across all channels.
     """
 
     _fields_ = [
@@ -1585,6 +1647,18 @@ def mtmd_gen_state_set_ref(ctx: mtmd_context_p, state: mtmd_gen_state_p) -> int:
     """Copy the last encoded reference to this model's state; nonzero means failure."""
     ...
 
+
+# MTMD_API const int32_t * mtmd_gen_state_get_ref_codes(const mtmd_gen_state * state, size_t * n_codes);
+@ctypes_function_mtmd("mtmd_gen_state_get_ref_codes", [mtmd_gen_state_p_ctypes, POINTER(c_size_t)], POINTER(c_int32))
+def mtmd_gen_state_get_ref_codes(
+    state: Optional[mtmd_gen_state_p], n_codes: Optional[_Pointer[c_size_t]],
+) -> _Pointer[c_int32]:
+    """Return borrowed frame-major reference codes, or NULL if there are none.
+
+    Copy the codes before replacing the reference or freeing the state.
+    """
+    ...
+
 # // defaults tuned for the loaded pipeline, callers override only what they care about
 # MTMD_API struct mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx);
 @ctypes_function_mtmd(
@@ -1655,11 +1729,64 @@ mtmd_helper_video_p = NewType("mtmd_helper_video_p", int)
 mtmd_helper_video_p_ctypes = c_void_p
 
 
+# struct mtmd_helper_video_stream_info {
+#     uint32_t width;    // as displayed (rotation and pixel aspect ratio applied)
+#     uint32_t height;
+#     float    fps;
+#     int32_t  n_frames; // -1 if unknown
+#     float    duration; // in seconds, -1 if unknown
+# };
+class mtmd_helper_video_stream_info(Structure):
+    _fields_ = [
+        ("width", c_uint32), ("height", c_uint32), ("fps", c_float),
+        ("n_frames", c_int32), ("duration", c_float),
+    ]
+
+
+# struct mtmd_helper_video_decoder {
+#     void * (*open)(void * user_data, const char * path, const unsigned char * buf, size_t len,
+#                    struct mtmd_helper_video_stream_info * info);
+#     bool (*start)(void * state, uint32_t width, uint32_t height, float fps, bool * fps_picked);
+#     bool (*read_frame)(void * state, unsigned char * rgb, uint32_t width, uint32_t height);
+#     const float * (*read_audio)(void * state, int sample_rate, size_t * n_samples);
+#     void (*close)(void * state);
+#     void * user_data;
+# };
+mtmd_helper_video_decoder_open = CFUNCTYPE(
+    c_void_p, c_void_p, c_char_p, POINTER(c_uint8), c_size_t, POINTER(mtmd_helper_video_stream_info),
+)
+mtmd_helper_video_decoder_start = CFUNCTYPE(c_bool, c_void_p, c_uint32, c_uint32, c_float, POINTER(c_bool))
+mtmd_helper_video_decoder_read_frame = CFUNCTYPE(c_bool, c_void_p, POINTER(c_uint8), c_uint32, c_uint32)
+# ctypes callbacks cannot return POINTER(c_float); return an address (or None) with the same C ABI.
+mtmd_helper_video_decoder_read_audio = CFUNCTYPE(c_void_p, c_void_p, c_int, POINTER(c_size_t))
+mtmd_helper_video_decoder_close = CFUNCTYPE(None, c_void_p)
+
+
+class mtmd_helper_video_decoder(Structure):
+    """Custom decoder: open, optional start/audio, read_frame, then close.
+
+    Keep callbacks, user_data and decoder state alive until
+    mtmd_helper_video_free() finishes. Copy buf during open if needed later. Frames are presentation-order RGB24 at the
+    requested size; a NULL rgb means skip. Audio is mono F32 at the requested
+    rate and must stay alive until the next decoder call. Catch callback errors
+    and return NULL/False; Python exceptions cannot propagate through C.
+    """
+    _fields_ = [
+        ("open", mtmd_helper_video_decoder_open),
+        ("start", mtmd_helper_video_decoder_start),
+        ("read_frame", mtmd_helper_video_decoder_read_frame),
+        ("read_audio", mtmd_helper_video_decoder_read_audio),
+        ("close", mtmd_helper_video_decoder_close),
+        ("user_data", c_void_p),
+    ]
+
+
 # struct mtmd_helper_video_init_params {
 #     float fps_target;            // desired output fps; <= 0 means use the video's native fps, defaulted to 4.0f
 #     const char * ffmpeg_bin_dir; // directory containing ffmpeg/ffprobe binaries; NULL means search PATH
 #     int64_t timestamp_interval_ms; // interval for adding timestamp as text chunk (example: "[10m50.5s]"); <= 0 means no timestamp, defaulted to 5000ms
 #     bool no_soundtrack; // suppress video audio for models that support it
+#     const struct mtmd_helper_video_decoder * decoder; // NULL selects built-in ffmpeg
 #     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
 # };
 class mtmd_helper_video_init_params(Structure):
@@ -1668,6 +1795,7 @@ class mtmd_helper_video_init_params(Structure):
         ("ffmpeg_bin_dir", c_char_p),
         ("timestamp_interval_ms", c_int64),
         ("no_soundtrack", c_bool),
+        ("decoder", POINTER(mtmd_helper_video_decoder)),
     ]
 mtmd_helper_video_init_params_p_ctypes = POINTER(mtmd_helper_video_init_params)
 
@@ -1774,7 +1902,7 @@ def mtmd_helper_bitmap_init_from_file(
 # // helper function to construct a mtmd_bitmap from a buffer containing a file
 # // supported formats:
 # //     image: formats supported by stb_image: jpg, png, bmp, gif, etc.
-# //            webp is decoded via ffmpeg, requires MTMD_VIDEO build with ffmpeg in PATH
+# //            webp uses built-in ffmpeg, or opt.video_params.decoder if ffmpeg is not built in
 # //     audio: formats supported by miniaudio: wav, mp3, flac
 # // note:
 # //   - for now, video input is only supported via C++ helper functions
@@ -1815,6 +1943,56 @@ def mtmd_helper_bitmap_init_from_buf(
         - audio files will be auto-detected based on magic bytes
         - output bitmap will have SHA-256 hash as the ID
     returns nullptr on failure
+    """
+    ...
+
+
+# enum mtmd_helper_media_type {
+#     MTMD_HELPER_MEDIA_TYPE_UNKNOWN,
+#     MTMD_HELPER_MEDIA_TYPE_IMAGE,
+#     MTMD_HELPER_MEDIA_TYPE_AUDIO,
+#     MTMD_HELPER_MEDIA_TYPE_VIDEO,
+# };
+class mtmd_helper_media_type(enum.IntEnum):
+    MTMD_HELPER_MEDIA_TYPE_UNKNOWN = 0
+    MTMD_HELPER_MEDIA_TYPE_IMAGE = 1
+    MTMD_HELPER_MEDIA_TYPE_AUDIO = 2
+    MTMD_HELPER_MEDIA_TYPE_VIDEO = 3
+
+
+# struct mtmd_helper_media_meta {
+#     enum mtmd_helper_media_type type;
+#     uint32_t width;
+#     uint32_t height;
+#     int32_t sample_rate; // audio source rate
+#     float duration; // seconds, -1 if unknown
+#     int32_t n_frames; // video, -1 if unknown
+# };
+# typedef struct mtmd_helper_media_meta mtmd_helper_media_meta;
+class mtmd_helper_media_meta(Structure):
+    """Header metadata; fields not applicable to the media type are left at defaults."""
+    _fields_ = [
+        ("type", c_int), ("width", c_uint32), ("height", c_uint32),
+        ("sample_rate", c_int32), ("duration", c_float), ("n_frames", c_int32),
+    ]
+
+
+# MTMD_API int32_t mtmd_helper_get_media_meta(
+#     const unsigned char * buf, size_t len,
+#     struct mtmd_helper_init_opt opt, struct mtmd_helper_media_meta * out);
+@ctypes_function_mtmd(
+    "mtmd_helper_get_media_meta",
+    [POINTER(c_uint8), c_size_t, mtmd_helper_init_opt, POINTER(mtmd_helper_media_meta)], c_int32,
+)
+def mtmd_helper_get_media_meta(
+    buf: _Pointer[c_uint8], length: int, opt: mtmd_helper_init_opt,
+    out: _Pointer[mtmd_helper_media_meta],
+) -> int:
+    """Read media metadata without decoding frames; return 0 on success, 1 if unrecognized.
+
+    Thread-safe; no model is needed. Video probing calls decoder open/close (or
+    ffprobe), so retain custom callbacks for the call. Audio uses source sample
+    rate; duration and video frame count are -1 when unknown. Output is caller-owned.
     """
     ...
 
@@ -2099,7 +2277,7 @@ class mtmd_helper_video_info(Structure):
 mtmd_helper_video_info_p_ctypes = POINTER(mtmd_helper_video_info)
 
 
-# // returns NULL on failure (ffprobe not found, file unreadable, etc.)
+# // returns NULL on failure (no decoder, ffprobe not found, file unreadable, etc.)
 # MTMD_API mtmd_helper_video * mtmd_helper_video_init(
 #                     struct mtmd_context * mctx,
 #                     const char * path,
@@ -2119,15 +2297,13 @@ def mtmd_helper_video_init(
 ) -> mtmd_helper_video_p:
     """
     helper function to init an mtmd_helper_video object
-    returns NULL on failure (ffprobe not found, file unreadable, etc.)
+    returns NULL on failure (no decoder, ffprobe not found, file unreadable, etc.)
     """
     ...
 
 
 # // Same as mtmd_helper_video_init(), but reads from an in-memory buffer.
-# // The buffer is copied internally; the caller does not need to keep it alive.
-# // Note: pipe input is not seekable, so seeking will use output-side seeking
-# // (ffmpeg decodes and discards frames up to the target position).
+# // The caller does not need to keep the buffer alive.
 # MTMD_API mtmd_helper_video * mtmd_helper_video_init_from_buf(
 #                     struct mtmd_context * mctx,
 #                     const unsigned char * buf, size_t len,
@@ -2152,8 +2328,8 @@ def mtmd_helper_video_init_from_buf(
     """
     helper function to init an mtmd_helper_video object from an in-memory video buffer
 
-    The buffer is copied internally, so the caller does not need to keep it alive
-    after this function returns.
+    The caller need not retain the input buffer after this call. A custom
+    decoder must copy any input bytes it needs during its open callback.
     """
     ...
 
@@ -2227,6 +2403,8 @@ class mtmd_helper_cap(Structure):
 
     text_gen is false for TTS-only models without a chat template.
     audio_stream describes realtime input, not streaming audio output.
+    audio_duplex identifies models that can speak while listening (Moshi/Hibiki).
+    video counts built-in decoder support only; custom decoders are not counted.
     """
 
     _fields_ = [
@@ -2235,6 +2413,7 @@ class mtmd_helper_cap(Structure):
         ("audio", c_bool),
         ("video", c_bool),
         ("audio_stream", c_bool),
+        ("audio_duplex", c_bool),
         ("text_gen", c_bool),
         ("audio_gen", c_bool),
         ("audio_gen_spk_ref", c_bool),
@@ -2246,6 +2425,7 @@ class mtmd_helper_cap(Structure):
         audio: bool
         video: bool
         audio_stream: bool
+        audio_duplex: bool
         text_gen: bool
         audio_gen: bool
         audio_gen_spk_ref: bool
@@ -2298,12 +2478,12 @@ mtmd_helper_gen_audio_p = NewType("mtmd_helper_gen_audio_p", int)
 mtmd_helper_gen_audio_p_ctypes = c_void_p
 
 # enum mtmd_helper_gen_audio_outtype {
-#     MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM, // raw PCM
-#     MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV, // WAV PCM 16-bit LE, mono
+#     MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM, // raw F32 PCM, channels interleaved
+#     MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV, // WAV PCM 16-bit LE
 # };
 class mtmd_helper_gen_audio_outtype(enum.IntEnum):
-    MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM = 0  # raw PCM
-    MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV = 1  # WAV PCM 16-bit LE, mono
+    MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM = 0  # raw F32 PCM, channels interleaved
+    MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV = 1  # WAV PCM 16-bit LE
 
 
 class mtmd_helper_gen_audio_out_mode(enum.IntEnum):
@@ -2322,11 +2502,16 @@ class mtmd_helper_gen_audio_out_mode(enum.IntEnum):
 #     int32_t n_past; // > 0 continues an existing sequence (LFM3A only)
 #     enum mtmd_helper_gen_audio_out_mode out_mode;
 #     mtmd_bitmap * speaker_ref; // optional, can be NULL
+#     const char * speaker_ref_text; // optional reference transcript (Fish S2, Qwen3-TTS, Drama 3)
 #     const char * lang; // optional, can be NULL
 #     int32_t  top_k;
 #     float    top_p;
 #     float    temp; // audio frame temperature if supported, < 0 = model default, 0 = greedy
 #     uint32_t seed; // UINT32_MAX for random (default: random)
+#     float speed;    // > 0, default 1.0 (model pace)
+#     float loudness; // < 0 LUFS, default 0.0 (model loudness)
+#     float cfg_scale; // > 0 guidance scale; 0.0 uses the model default
+#     int32_t flow_steps; // flow solver steps; 0 uses the model default
 #     enum mtmd_helper_gen_audio_outtype out_type;
 # };
 class mtmd_helper_gen_audio_inp(Structure):
@@ -2338,11 +2523,16 @@ class mtmd_helper_gen_audio_inp(Structure):
         ("n_past", c_int32),
         ("out_mode", c_int),
         ("speaker_ref", mtmd_bitmap_p_ctypes),
+        ("speaker_ref_text", c_char_p),
         ("lang", c_char_p),
         ("top_k", c_int32),
         ("top_p", c_float),
         ("temp", c_float),
         ("seed", c_uint32),
+        ("speed", c_float),
+        ("loudness", c_float),
+        ("cfg_scale", c_float),
+        ("flow_steps", c_int32),
         ("out_type", c_int),
     ]
 
@@ -2354,11 +2544,16 @@ class mtmd_helper_gen_audio_inp(Structure):
         n_past: int
         out_mode: int
         speaker_ref: mtmd_bitmap_p
+        speaker_ref_text: Optional[bytes]
         lang: Optional[bytes]
         top_k: int
         top_p: float
         temp: float
         seed: int
+        speed: float
+        loudness: float
+        cfg_scale: float
+        flow_steps: int
         out_type: int
 
 # MTMD_API struct mtmd_helper_gen_audio_inp mtmd_helper_gen_audio_inp_default(void);
@@ -2385,7 +2580,7 @@ def mtmd_helper_gen_audio_init(
     /,
 ) -> mtmd_helper_gen_audio_p:
     """
-    Initialize the experimental audio generation helper context.
+    Initialize the audio helper; NULL means the model/context cannot run it.
     """
     ...
 
@@ -2413,6 +2608,13 @@ def mtmd_helper_gen_audio_reset(
 ):
     ...
 
+# MTMD_API int32_t mtmd_helper_gen_audio_max_frames(const mtmd_helper_gen_audio * ctx);
+@ctypes_function_mtmd("mtmd_helper_gen_audio_max_frames", [mtmd_helper_gen_audio_p_ctypes], c_int32)
+def mtmd_helper_gen_audio_max_frames(ctx: mtmd_helper_gen_audio_p) -> int:
+    """Return the model's default frame limit; 0 means it stops by itself."""
+    ...
+
+# // returns 0 on success, 2 for invalid model input, 1 for other errors
 # MTMD_API int32_t mtmd_helper_gen_audio_set_input(
 #                         mtmd_helper_gen_audio * ctx,
 #                         const struct mtmd_helper_gen_audio_inp * inp);
@@ -2429,6 +2631,7 @@ def mtmd_helper_gen_audio_set_input(
     inp: POINTER(mtmd_helper_gen_audio_inp),  # type: ignore
     /,
 ) -> c_int32:
+    """Set input: 0 succeeds, 2 means invalid input for the model, 1 means other errors."""
     ...
 
 # // processes at most n_batch prompt tokens per call
@@ -2580,7 +2783,8 @@ def mtmd_helper_gen_audio_get_output(
     out_data is owned by the helper context and remains valid until the next
     get_output() or reset() call.
 
-    out_n_samples (optional, can be NULL) receives the number of generated PCM samples.
+    out_n_samples (optional, can be NULL) counts PCM samples per channel.
+    Read n_channels from mtmd_gen_audio_get_info(); raw PCM is interleaved.
     In stream mode, returns only new audio; out_data_len is zero until a window is ready.
     """
     ...
