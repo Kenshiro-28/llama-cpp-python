@@ -462,6 +462,27 @@ class LlamaSpecEngine(abc.ABC):
         """
         _ = batch, seq_id
 
+    def process_tokens(
+        self, tokens: Sequence[int], positions: Sequence[int], outputs: Sequence[bool],
+        seq_id: int = 0,
+    ) -> None:
+        """Consume text rows submitted to the target, preserving the legacy hook."""
+        if type(self).process is LlamaSpecEngine.process:
+            return
+        from llama_cpp import llama_cpp as lib
+
+        count = len(tokens)
+        sequence = (lib.llama_seq_id * 1)(seq_id)
+        batch = lib.llama_batch(
+            n_tokens=count,
+            token=(lib.llama_token * count)(*tokens),
+            pos=(lib.llama_pos * count)(*positions),
+            n_seq_id=(ctypes.c_int32 * count)(*([1] * count)),
+            seq_id=(ctypes.POINTER(lib.llama_seq_id) * count)(*([sequence] * count)),
+            logits=(ctypes.c_int8 * count)(*outputs),
+        )
+        self.process(batch, seq_id=seq_id)
+
     @abc.abstractmethod
     def draft(
         self,
@@ -1466,17 +1487,20 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
 
     def process_media(self, batch: Any) -> None:
         """Consume the borrowed MTMD sub-batch before its buffers are reused."""
+        if batch.seq_id != 0:
+            raise NotImplementedError("MTP speculative decoding currently supports seq_id=0")
         expected_n_pos = 4 if self.target_model.rope_type() in (
             self._llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_MROPE,
             self._llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_IMROPE,
         ) else 1
         if batch.n_embd != self.target_model.n_embd_inp() or batch.n_pos != expected_n_pos:
             raise ValueError("MTMD embedding width or position axes do not match the MTP target")
-        # MTMD's media helper requests no output rows; its borrowed view omits flags.
-        outputs = (ctypes.c_int8 * int(batch.n_tokens))()
-        self.process(self._llama_cpp_lib.llama_batch(
-            n_tokens=batch.n_tokens, embd=batch.embd, pos=batch.pos, logits=outputs,
-        ), seq_id=int(batch.seq_id))
+        count = int(batch.n_tokens)
+        if count <= 0:
+            return
+        row_start = self._target_row_start(count, [False] * count)
+        if row_start < count:
+            self._process_media_rows(batch.embd, batch.pos, count, row_start)
 
     def __init__(
         self,
@@ -1525,7 +1549,10 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
             # draft_n_max positions. Keep native recurrent snapshots so the
             # speculative branch can normally be discarded without serializing
             # state through host memory.
-            draft_ctx_params.n_rs_seq = max(0, int(config.draft_n_max))
+            draft_ctx_params.n_rs_seq = min(
+                config.draft_n_max,
+                max(0, min(draft_ctx_params.n_batch, draft_ctx_params.n_ubatch or draft_ctx_params.n_batch) - 2),
+            )
             # llama.cpp's draft context produces one output per sequence.  Keeping
             # this separate from the target verification limits avoids reserving
             # an unnecessary (1 + n_draft) output buffer in the MTP graph.
@@ -1551,13 +1578,7 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
             target_addr = ctypes.cast(target_context.ctx, ctypes.c_void_p).value
             self.is_mem_shared = other_addr == target_addr
             self.chain_heads = self.n_mtp_layers > 1 and not self.is_mem_shared
-            self.batch = internals.LlamaBatch(
-                n_tokens=self.draft_context.n_batch(),
-                embd=self.n_embd,
-                n_seq_max=1,
-                mixed=True,
-                verbose=verbose,
-            )
+            self.batch = internals.LlamaBatchExt(context=self.draft_context)
             self.embedding_batch = None
             self._use_dev_h = self._dev_h_enabled = False
             self._verify_h_device_rows = 0
@@ -1923,39 +1944,56 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
             ):
                 raise NotImplementedError("MTP speculative decoding currently supports one sequence")
 
-        row_start = 0
-        if self.is_mem_shared:
-            if bool(batch.logits) and not batch.logits[n_tokens - 1]:
-                self.verify_h = np.empty((0, self.n_embd), dtype=np.float32)
-                self.verify_tokens.clear()
-                self.verify_positions.clear()
-                self.verify_embeddings = None
-                self.verify_media_positions = None
-                return
-            # Legacy batches without output flags select only their final row.
-            if not bool(batch.logits) or not all(batch.logits[i] for i in range(n_tokens)):
-                row_start = n_tokens - 1
-        n_rows = n_tokens - row_start
-
-        embeddings = None
-        media_positions = None
+        outputs = batch.logits if bool(batch.logits) else None
         if has_tokens:
-            positions = [int(batch.pos[i]) for i in range(row_start, n_tokens)]
-            tokens = [int(batch.token[i]) for i in range(row_start, n_tokens)]
+            self.process_tokens(batch.token[:n_tokens], batch.pos[:n_tokens], outputs, seq_id)
         else:
-            n_pos = 4 if self.target_model.rope_type() in (
-                self._llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_MROPE,
-                self._llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_IMROPE,
-            ) else 1
-            pos_rows = np.ctypeslib.as_array(
-                batch.pos, shape=(n_tokens * n_pos,)
-            ).reshape(n_pos, n_tokens).T[row_start:]
-            positions = pos_rows[:, 0].tolist()
-            media_positions = pos_rows.tolist() if n_pos > 1 else positions
-            tokens = []
-            embeddings = self._copy_rows(
-                batch.embd, n_tokens, self.target_model.n_embd_inp()
-            )[row_start:]
+            row_start = self._target_row_start(n_tokens, outputs)
+            if row_start < n_tokens:
+                self._process_media_rows(batch.embd, batch.pos, n_tokens, row_start)
+
+    def process_tokens(
+        self, tokens: Sequence[int], positions: Sequence[int],
+        outputs: Optional[Sequence[bool]], seq_id: int = 0,
+    ) -> None:
+        if seq_id != 0:
+            raise NotImplementedError("MTP speculative decoding currently supports seq_id=0")
+        count = len(tokens)
+        row_start = self._target_row_start(count, outputs)
+        if row_start < count:
+            self._consume_target_rows(tokens[row_start:], positions[row_start:], row_start)
+
+    def _target_row_start(self, count: int, outputs: Optional[Sequence[bool]]) -> int:
+        if not self.is_mem_shared or count == 0:
+            return 0
+        if outputs is None:
+            # A legacy batch with an omitted mask requests its final output.
+            return count - 1
+        if not outputs[count - 1]:
+            self.verify_h = np.empty((0, self.n_embd), dtype=np.float32)
+            self.verify_tokens.clear()
+            self.verify_positions.clear()
+            self.verify_embeddings = None
+            self.verify_media_positions = None
+            return count
+        return 0 if all(outputs[i] for i in range(count)) else count - 1
+
+    def _process_media_rows(self, embd, pos, count: int, row_start: int) -> None:
+        n_pos = 4 if self.target_model.rope_type() in (
+            self._llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_MROPE,
+            self._llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_IMROPE,
+        ) else 1
+        pos_rows = np.ctypeslib.as_array(pos, shape=(count * n_pos,)).reshape(n_pos, count).T[row_start:]
+        positions = pos_rows[:, 0].tolist()
+        embeddings = self._copy_rows(embd, count, self.target_model.n_embd_inp())[row_start:]
+        self._consume_target_rows(
+            [], positions, row_start, embeddings=embeddings,
+            media_positions=pos_rows.tolist() if n_pos > 1 else positions,
+        )
+
+    def _consume_target_rows(
+        self, tokens, positions, row_start, *, embeddings=None, media_positions=None,
+    ) -> None:
         # Only non-shared drafts need every row for catch-up. Sparse shared-KV
         # output uses the original batch index, not a compact output index.
         if getattr(self, "_use_dev_h", False):
@@ -1966,7 +2004,7 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
             if row_start else self.target_context.get_embeddings_nextn()
         )
         target_h = self._copy_rows(
-            pointer, n_rows, self.n_embd
+            pointer, len(positions), self.n_embd
         )
 
         self._process_target_rows(
@@ -2033,8 +2071,7 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
             if embeddings is None:
                 catchup_batch = self.batch
                 catchup_batch.reset()
-                for token, pos, hidden in zip(tokens, positions, shifted_h):
-                    catchup_batch.add_token_embedding(token, hidden, pos, [0], False)
+                catchup_batch.add_tokens(tokens, positions=positions, states=shifted_h)
             else:
                 if self.embedding_batch is None:
                     from llama_cpp import _internals as internals
@@ -2155,7 +2192,7 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
         context_checkpoint = self.checkpoint(seq_id)
         chain_h: List[npt.NDArray[np.float32]] = [self.pending_h.copy()]
         self.batch.reset()
-        self.batch.add_token_embedding(id_last, self.pending_h, n_past, [0], True)
+        self.batch.add_token(id_last, n_past, output=True, state=self.pending_h)
         output_index = 0
 
         try:
@@ -2187,17 +2224,14 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
                     chain_h.append(hidden.copy())
                     for row, row_hidden in enumerate(chain_h):
                         row_token = id_last if row == 0 else result[row - 1]
-                        self.batch.add_token_embedding(
-                            row_token,
-                            row_hidden,
-                            n_past + row,
-                            [0],
-                            row == len(chain_h) - 1,
+                        self.batch.add_token(
+                            row_token, n_past + row,
+                            output=row == len(chain_h) - 1, state=row_hidden,
                         )
                     output_index = len(chain_h) - 1
                 else:
                     next_pos = n_past if self.is_mem_shared else n_past + step + 1
-                    self.batch.add_token_embedding(token, hidden, next_pos, [0], True)
+                    self.batch.add_token(token, next_pos, output=True, state=hidden)
                     output_index = 0
         finally:
             if self.chain_heads:
@@ -2238,6 +2272,9 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
     planes and clear the fourth, matching llama.cpp's fused injection path.
     """
 
+    supports_predecoded_media = True
+    has_markov_context = False
+
     def __init__(
         self,
         config: SpecConfig,
@@ -2269,7 +2306,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
         self._use_dev_features = False
         self._suppressed_tokens: Tuple[int, ...] = ()
         self.is_lilicorr = False
-        self._lilicorr_features: Dict[int, npt.NDArray[np.float32]] = {}
+        self._context_features: Dict[int, npt.NDArray[np.float32]] = {}
         self.draft_model = None
         self.draft_context = None
         self.noise_batch = None
@@ -2286,9 +2323,9 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
             self.is_dflash2 = self.resolved_type == SpeculativeType.DRAFT_DFLASH2
             self.is_lilicorr = self.resolved_type == SpeculativeType.DRAFT_LILICORR
             self.selector_top_k = self.draft_model.dflash_selector_top_k()
-            self.is_mrope = (
-                self.draft_model.rope_type()
-                == llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_MROPE
+            self.is_mrope = self.draft_model.rope_type() in (
+                llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_MROPE,
+                llama_cpp_lib.llama_rope_type.LLAMA_ROPE_TYPE_IMROPE,
             )
             self.target_layer_ids = self.draft_model.target_layer_ids()
             if not self.target_layer_ids:
@@ -2306,6 +2343,9 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 raise ValueError("DFlash draft model has no mask token")
 
             metadata = self.draft_model.metadata()
+            self.has_markov_context = self.is_dspark and self._metadata_bool(
+                metadata, "dflash.has_markov_context", False
+            )
             self.block_size = self._metadata_int(
                 metadata, "dflash.block_size", 16
             )
@@ -2354,12 +2394,15 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
             # Recurrent/hybrid sidecars need one native snapshot per possible
             # speculative position.  Non-recurrent DFlash sidecars clamp this
             # request to zero and use ordinary native KV/SWA suffix removal.
-            draft_ctx_params.n_rs_seq = max(0, int(self.draft_limit))
             draft_ctx_params.n_batch = max(
                 int(draft_ctx_params.n_batch), block_capacity
             )
             draft_ctx_params.n_ubatch = max(
                 int(draft_ctx_params.n_ubatch), block_capacity
+            )
+            draft_ctx_params.n_rs_seq = min(
+                self.draft_limit,
+                max(0, min(draft_ctx_params.n_batch, draft_ctx_params.n_ubatch) - 2),
             )
             draft_ctx_params.n_outputs_max = block_capacity
             draft_ctx_params.n_outputs_max_per_seq = (
@@ -2370,15 +2413,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 params=draft_ctx_params,
                 verbose=verbose,
             )
-            if self.is_lilicorr:
-                self.noise_batch = internals.LlamaBatchExt(context=self.draft_context)
-            else:
-                self.noise_batch = internals.LlamaBatch(
-                    n_tokens=block_capacity,
-                    embd=0,
-                    n_seq_max=1,
-                    verbose=verbose,
-                )
+            self.noise_batch = internals.LlamaBatchExt(context=self.draft_context)
             self._configure_draft_execution(internals)
 
             self._use_native_draft_rollback = (
@@ -2389,17 +2424,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 or self.draft_context.n_rs_seq() >= self.draft_limit
             )
             self._configure_device_features()
-            if self._use_dev_features:
-                self.inject_batch = internals.LlamaBatchExt(context=self.draft_context)
-            else:
-                self.inject_batch = internals.LlamaBatch(
-                    n_tokens=self.draft_context.n_ubatch(),
-                    embd=self.n_embd_enc,
-                    n_seq_max=1,
-                    verbose=verbose,
-                )
-                if self.is_mrope:
-                    self.inject_batch.enable_mrope_positions()
+            self.inject_batch = internals.LlamaBatchExt(context=self.draft_context)
             self._pending_verification_checkpoint = None
             self._active_verification_checkpoint = None
             self.verify_positions: List[int] = []
@@ -2451,7 +2476,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
         for layer_id in self.target_layer_ids:
             self.target_context.set_embeddings_layer_inp(layer_id, True)
         self.draft_context.set_embeddings_nextn(
-            True, masked=not self.is_dflash2 and not self.is_lilicorr
+            True, masked=not (self.is_dflash2 or self.is_lilicorr or self.has_markov_context)
         )
         self.draft_context.set_causal_attn(self.causal_attn)
 
@@ -2625,15 +2650,43 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                     "DFlash speculative decoding currently supports one sequence"
                 )
 
-        # Match llama.cpp: pinned image rows can exhaust a windowed draft cache.
-        if has_embeddings and n_tokens > 1 and batch.pos[0] == batch.pos[n_tokens - 1]:
-            return
+        positions = batch.pos[:n_tokens]
+        if has_embeddings:
+            self._process_media_positions(positions, seq_id)
+        else:
+            self._process_target_positions(positions, seq_id)
 
+    def process_media(self, batch: Any) -> None:
+        """Consume layer captures from the MTMD callback before the next decode."""
+        if batch.seq_id != 0:
+            raise NotImplementedError("DFlash speculative decoding currently supports seq_id=0")
+        if batch.n_tokens > 0:
+            self._process_media_positions(batch.pos[:batch.n_tokens], batch.seq_id)
+
+    def _process_media_positions(self, positions: Sequence[int], seq_id: int) -> None:
+        # Pinned image rows can exhaust a windowed draft cache.
+        if len(positions) > 1 and positions[0] == positions[-1]:
+            return
+        self.target_context.synchronize()
+        self._process_target_positions(positions, seq_id)
+
+    def process_tokens(
+        self, tokens: Sequence[int], positions: Sequence[int], outputs: Sequence[bool],
+        seq_id: int = 0,
+    ) -> None:
+        if seq_id != 0:
+            raise NotImplementedError("DFlash speculative decoding currently supports seq_id=0")
+        self._process_target_positions(positions, seq_id)
+
+    def _process_target_positions(self, target_positions: Sequence[int], seq_id: int) -> None:
+        n_tokens = len(target_positions)
+        if not n_tokens:
+            return
         chunk_size = self.draft_context.n_ubatch()
         feature_chunks: List[npt.NDArray[np.float32]] = []
         for offset in range(0, n_tokens, chunk_size):
             count = min(chunk_size, n_tokens - offset)
-            positions = [int(batch.pos[offset + i]) for i in range(count)]
+            positions = target_positions[offset : offset + count]
             if getattr(self, "_use_dev_features", False):
                 self.inject_batch.reset()
                 for i, position in enumerate(positions):
@@ -2645,6 +2698,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                         f"DFlash device KV injection failed with status {status} "
                         f"at feature row offset {offset}"
                     )
+                self._store_context_features(positions)
                 continue
             features = self._gather_target_features(
                 batch_rows=n_tokens, offset=offset, count=count
@@ -2652,7 +2706,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
             feature_chunks.append(features)
             self._inject_target_features(features, positions, seq_id=seq_id)
 
-        self.verify_positions = [int(batch.pos[i]) for i in range(n_tokens)]
+        self.verify_positions = list(target_positions)
         self.verify_features = (
             np.concatenate(feature_chunks, axis=0) if feature_chunks
             else np.empty((0, self.n_embd_enc), dtype=np.float32)
@@ -2676,42 +2730,34 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
             count = min(chunk_size, len(positions) - offset)
             self.inject_batch.reset()
             chunk_positions = positions[offset : offset + count]
-            if getattr(self, "is_mrope", False):
-                self.inject_batch.add_embeddings_mrope(
-                    features[offset : offset + count].reshape(-1),
-                    pos_array=[
-                        chunk_positions,
-                        chunk_positions,
-                        chunk_positions,
-                        [0] * count,
-                    ],
-                    seq_ids=[seq_id],
-                )
-            else:
-                self.inject_batch.add_embeddings(
-                    features[offset : offset + count].reshape(-1),
-                    pos_array=chunk_positions,
-                    seq_ids=[seq_id],
-                )
+            coordinates = (
+                [(p, p, p, 0) for p in chunk_positions] if self.is_mrope else chunk_positions
+            )
+            self.inject_batch.add_embeddings(
+                features[offset : offset + count], positions=coordinates, seq_ids=[seq_id],
+            )
             status = self.draft_context.decode(self.inject_batch)
             if status != 0:
                 raise RuntimeError(
                     "DFlash KV injection failed with status "
                     f"{status} at feature row offset {offset}"
                 )
-            if self.is_lilicorr:
-                projected = self._copy_rows(
-                    self.draft_context.get_embeddings_nextn(), count, self.n_embd_dec
-                )
-                for position, row in zip(chunk_positions, projected):
-                    self._lilicorr_features[int(position)] = row.copy()
-                self._trim_lilicorr_features(int(chunk_positions[-1]) + 1)
+            self._store_context_features(chunk_positions)
 
-    def _trim_lilicorr_features(self, end: int) -> None:
+    def _store_context_features(self, positions: Sequence[int]) -> None:
+        if self.is_lilicorr or self.has_markov_context:
+            projected = self._copy_rows(
+                self.draft_context.get_embeddings_nextn(), len(positions), self.n_embd_dec
+            )
+            for position, row in zip(positions, projected):
+                self._context_features[int(position)] = row.copy()
+            self._trim_context_features(int(positions[-1]) + 1)
+
+    def _trim_context_features(self, end: int) -> None:
         """Keep only the projected rows near the committed draft boundary."""
-        if self.is_lilicorr:
-            self._lilicorr_features = {
-                pos: row for pos, row in self._lilicorr_features.items()
+        if self.is_lilicorr or self.has_markov_context:
+            self._context_features = {
+                pos: row for pos, row in self._context_features.items()
                 if max(0, end - self.block_size - 1) <= pos < end
             }
 
@@ -2732,9 +2778,9 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 "size": 0,
                 "flags": 0,
             }
-            if self.is_lilicorr:
+            if self.is_lilicorr or self.has_markov_context:
                 # Rows are owned and immutable; snapshots retain them across cache updates.
-                checkpoint["lilicorr_features"] = dict(self._lilicorr_features)
+                checkpoint["context_features"] = dict(self._context_features)
             if self._use_native_draft_rollback:
                 self._checkpoint_stats["native_captures"] += 1
             else:
@@ -2819,8 +2865,8 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 ):
                     raise RuntimeError("DFlash native draft-context rollback failed")
                 self._checkpoint_stats["native_restores"] += 1
-            if self.is_lilicorr:
-                self._lilicorr_features = dict(checkpoint["lilicorr_features"])
+            if self.is_lilicorr or self.has_markov_context:
+                self._context_features = dict(checkpoint["context_features"])
             self.verify_positions.clear()
             self.verify_features = np.empty(
                 (0, self.n_embd_enc), dtype=np.float32
@@ -2886,7 +2932,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
         position = self.verify_positions[count - 1] + 1
         if not self.draft_context.memory_seq_rm(seq_id, position, -1):
             raise RuntimeError("DFlash native verification rollback failed")
-        self._trim_lilicorr_features(position)
+        self._trim_context_features(position)
         self.verify_positions.clear()
         self.verify_features = np.empty(
             (0, self.n_embd_enc), dtype=np.float32
@@ -2903,7 +2949,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
         if self._use_native_draft_rollback:
             if not self.draft_context.memory_seq_rm(seq_id, position, -1):
                 raise RuntimeError("DFlash draft-context truncation failed")
-            self._trim_lilicorr_features(position)
+            self._trim_context_features(position)
         else:
             checkpoint = self._active_verification_checkpoint
             if checkpoint is None:
@@ -2950,11 +2996,18 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 0 if self.is_dspark and self.sample_from_anchor else 1
             )
         )
+        markov_anchor = None
+        if self.has_markov_context:
+            self._pending_verification_checkpoint = None
+            markov_anchor = self._context_features.get(n_past - 1)
+            if markov_anchor is None or n_past + n_block_tokens > self.draft_context.n_ctx_seq():
+                return np.empty(0, dtype=np.intc)
+
         self.noise_batch.reset()
         tokens = [id_last] + [self.mask_token_id] * (n_block_tokens - 1)
         positions = [n_past + i for i in range(n_block_tokens)]
         if self.is_lilicorr:
-            anchor = self._lilicorr_features.get(n_past - 1)
+            anchor = self._context_features.get(n_past - 1)
             if anchor is None:
                 if n_past != 0:
                     raise RuntimeError(
@@ -2966,11 +3019,16 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 states=np.broadcast_to(anchor, (n_block_tokens, self.n_embd_dec)),
             )
         else:
-            self.noise_batch.add_sequence(
-                token_array=tokens,
-                pos_array=positions,
+            states = None
+            if markov_anchor is not None:
+                states = np.zeros((n_block_tokens, self.n_embd_dec), dtype=np.float32)
+                states[0] = markov_anchor
+            self.noise_batch.add_tokens(
+                tokens,
+                positions=positions,
                 seq_ids=[seq_id],
-                logits_array=[not self.is_dflash2] * n_block_tokens,
+                outputs=[not self.is_dflash2] * n_block_tokens,
+                states=states,
             )
 
         self._pending_verification_checkpoint = None
@@ -3077,7 +3135,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
     def clear(self) -> None:
         """Clear request-local draft cache and verification bookkeeping."""
         self._checkpoint_owner = None
-        self._lilicorr_features.clear()
+        self._context_features.clear()
         if self._closed:
             return
         self._pending_verification_checkpoint = None
@@ -3094,7 +3152,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
     def close(self) -> None:
         """Idempotently release all DFlash/DSpark native resources."""
         self._checkpoint_owner = None
-        self._lilicorr_features.clear()
+        self._context_features.clear()
         if self._closed:
             return
         self._closed = True

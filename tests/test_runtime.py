@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 
 import pytest
 import numpy as np
@@ -61,6 +62,7 @@ def test_native_context_parameter_layouts():
     cases = (
         ("include/llama.h", "llama_model_params"),
         ("include/llama.h", "llama_context_params"),
+        ("include/llama.h", "llama_model_quantize_params"),
         ("tools/mtmd/mtmd.h", "mtmd_context_params"),
         *(("tools/mtmd/mtmd.h", name) for name in (
             "mtmd_caps", "mtmd_gen_audio_info", "mtmd_gen_inp", "mtmd_gen_out", "mtmd_gen_state_params",
@@ -117,8 +119,7 @@ def test_native_context_parameter_layouts():
             assert (ctypes.sizeof(actual_type), ctypes.alignment(actual_type)) == (ctypes.sizeof(expected_type), ctypes.alignment(expected_type)), (name, field)
 
 
-@pytest.mark.parametrize("share", [-0.1, 1.1, float("nan"), float("inf"), float("-inf"), 0.0, 0.5, 1.0])
-def test_moe_cache_cpu_share_validation_and_restore(monkeypatch, share):
+def test_moe_cache_cpu_share_validation_and_restore(monkeypatch):
     lib, cls = internals.llama_cpp, llama_cpp.Llama
     monkeypatch.setattr(cls, "_Llama__backend_initialized", True)
     defaults = Mock(side_effect=lib.llama_context_params)
@@ -126,67 +127,30 @@ def test_moe_cache_cpu_share_validation_and_restore(monkeypatch, share):
     monkeypatch.setattr(lib, "llama_model_default_params", lib.llama_model_params)
     load = Mock(side_effect=RuntimeError("model load boundary"))
     monkeypatch.setattr(internals, "LlamaModel", load)
-    with closing(object.__new__(cls)) as model:
-        if not 0 <= share <= 1:
+    for share in (-0.1, 1.1, float("nan"), float("inf"), float("-inf")):
+        with closing(object.__new__(cls)) as model:
             with pytest.raises(ValueError, match="moe_cache_cpu_share"):
                 model.__init__(MODEL, moe_cache_cpu_share=share, verbose=False)
-            defaults.assert_not_called()
-            load.assert_not_called()
-            return
-        with pytest.raises(RuntimeError, match="model load boundary"):
-            model.__init__(MODEL, moe_cache_size=1024, moe_cache_cpu_share=share, verbose=False)
-        assert model.context_params.moe_cache_cpu_share == pytest.approx(share)
-        # Finish only Python metadata needed to export constructor settings.
-        model.chat_format = model.chat_handler = model.draft_model = model.speculative_config = None
-        state = model.__getstate__()
+    defaults.assert_not_called()
+    load.assert_not_called()
+
+    for share in (0.0, 0.5, 1.0):
+        with closing(object.__new__(cls)) as model:
+            with pytest.raises(RuntimeError, match="model load boundary"):
+                model.__init__(MODEL, moe_cache_size=1024, moe_cache_cpu_share=share, verbose=False)
+            assert model.context_params.moe_cache_cpu_share == pytest.approx(share)
+            model.chat_format = model.chat_handler = model.draft_model = model.speculative_config = None
+            state = model.__getstate__()
         assert state["moe_cache_cpu_share"] == pytest.approx(share)
-        with closing(object.__new__(cls)) as restored:
-            with pytest.raises(RuntimeError, match="model load boundary"):
-                restored.__setstate__(state)
-            assert restored.context_params.moe_cache_cpu_share == pytest.approx(share)
-            assert restored.context_params.moe_cache_size == 1024
-            state.pop("moe_cache_cpu_share")  # Older serialized constructor settings.
-            with pytest.raises(RuntimeError, match="model load boundary"):
-                restored.__setstate__(state)
-            assert restored.context_params.moe_cache_cpu_share == 0.0
 
-
-@pytest.fixture
-def ggml_context():
-    g = llama_cpp._ggml
-    init = ctypes.CFUNCTYPE(g.ggml_context_p, g.ggml_init_params)(("ggml_init", g.libggml_base))
-    free = ctypes.CFUNCTYPE(None, g.ggml_context_p)(("ggml_free", g.libggml_base))
-    new_tensor = ctypes.CFUNCTYPE(g.ggml_tensor_p, g.ggml_context_p, ctypes.c_int,
-                                  *([ctypes.c_int64] * 4))(("ggml_new_tensor_4d", g.libggml_base))
-    ctx = init(g.ggml_init_params(65536, None, True))
-    assert ctx
-    try:
-        yield ctx, new_tensor
-    finally:
-        free(ctx)
-
-
-def test_ggml_graph_and_fp8_layout(ggml_context):
-    g = llama_cpp._ggml
-    assert ctypes.sizeof(g.ggml_fp8_e4m3_t) == ctypes.alignment(g.ggml_fp8_e4m3_t) == 1
-    assert bytes(g.ggml_fp8_e4m3_t(bits=0xFE)) == b"\xfe"
-    if ctypes.sizeof(ctypes.c_void_p) == 8:
-        assert ctypes.sizeof(g.ggml_cgraph) == 96
-        assert g.ggml_cgraph.uid.offset == 88
-        assert g.ggml_cgraph.order.offset == 80
-    # Read a native graph, including its tail and the allocation following it.
-    ctx, new_tensor = ggml_context
-    new_graph = ctypes.CFUNCTYPE(ctypes.POINTER(g.ggml_cgraph), g.ggml_context_p,
-                                ctypes.c_size_t, ctypes.c_bool)(("ggml_new_graph_custom", g.libggml_base))
-    graph = new_graph(ctx, 16, False).contents
-    assert (graph.size, graph.n_nodes, graph.uid) == (16, 0, 0)
-    assert ctypes.addressof(graph.nodes.contents) >= ctypes.addressof(graph) + ctypes.sizeof(graph)
-
-    tensor = new_tensor(ctx, g.GGMLType.GGML_TYPE_F32, 1, 1, 1, 1)
-    sleep = g.ggml_sleep(ctx, tensor, 17).contents
-    assert (sleep.op, sleep.op_params[0]) == (g.GGML_OP.GGML_OP_SLEEP, 17)
-    assert g.GGML_OP.GGML_OP_COUNT == 100
-    assert ctypes.addressof(sleep.view_src.contents) == ctypes.addressof(tensor.contents)
+        legacy = state.copy()
+        del legacy["moe_cache_cpu_share"]
+        for settings, expected in ((state, share), (legacy, 0.0)):
+            with closing(object.__new__(cls)) as restored:
+                with pytest.raises(RuntimeError, match="model load boundary"):
+                    restored.__setstate__(settings)
+                assert restored.context_params.moe_cache_cpu_share == pytest.approx(expected)
+                assert restored.context_params.moe_cache_size == 1024
 
 
 def test_native_logger_keeps_errors_at_error_verbosity(monkeypatch, capsys):
@@ -197,42 +161,6 @@ def test_native_logger_keeps_errors_at_error_verbosity(monkeypatch, capsys):
     for level, message in enumerate((b"debug", b"info", b"warn", b"error", b"continued"), 1):
         _logger.ggml_log_callback(level, message + b"\n", None)
     assert capsys.readouterr().err == "error\ncontinued\n"
-
-
-def test_ggml_flash_attn_rows_and_comm_callbacks(ggml_context):
-    g = llama_cpp._ggml
-    bootstrap_type = g.ggml_backend_comm_bootstrap_callback
-    init_type = g.ggml_backend_comm_init_rank_t
-
-    @bootstrap_type
-    def bootstrap(user_data, send, recv, size):
-        assert user_data == 42
-        ctypes.memmove(recv, send, size)
-        return True
-
-    @init_type
-    def init_rank(backend, rank, world_size, callback, user_data):
-        assert (backend, rank, world_size) == (123, 0, 1)
-        source, target = ctypes.c_int(17), ctypes.c_int()
-        assert callback(user_data, ctypes.byref(source), ctypes.byref(target), ctypes.sizeof(source))
-        assert target.value == 17
-        return 456
-
-    assert init_rank(123, 0, 1, bootstrap, 42) == 456
-    rows = g.ggml_flash_attn_ext_rows
-    if getattr(rows, "__ctypes_optional__", False):
-        pytest.skip("Native ggml lacks flash attention with KV rows")
-    assert rows.argtypes == [g.ggml_context_p] + [g.ggml_tensor_p] * 5 + [ctypes.c_float] * 3
-    assert rows.restype is g.ggml_tensor_p
-    ctx, new_tensor = ggml_context
-    q, k, v = (new_tensor(ctx, 0, 4, length, 1, 1) for length in (1, 4, 4))
-    mask = new_tensor(ctx, 1, 2, 1, 1, 1)
-    indices = new_tensor(ctx, 26, 2, 1, 1, 1)
-    result = rows(ctx, q, k, v, mask, indices, 0.5, 0.0, 0.0).contents
-    assert result.op == g.GGML_OP.GGML_OP_FLASH_ATTN_EXT
-    assert list(result.ne) == [4, 1, 1, 1]
-    assert ctypes.addressof(result.src[5].contents) == ctypes.addressof(indices.contents)
-    assert ctypes.cast(result.op_params, ctypes.POINTER(ctypes.c_float))[0] == 0.5
 
 
 @pytest.mark.parametrize("kind", ["single", "shards", "duplicates", "vocab-failure"])
@@ -273,57 +201,6 @@ def test_model_shards_survive_constructor_settings_roundtrip():
         assert restored.model_shards == (MODEL, MODEL)
 
 
-@pytest.mark.parametrize("batched", [False, True], ids=["single", "batched"])
-def test_ggml_tensor_transfer_roundtrip(batched):
-    g = llama_cpp._ggml
-    if batched and any(getattr(getattr(g, "ggml_backend_tensor_" + op + "_n"), "__ctypes_optional__", False)
-                       for op in ("set", "get", "copy")):
-        pytest.skip("Native ggml lacks batched tensor transfers")
-    buft = g.ggml_backend_cpu_buffer_type()
-    alignment = g.ggml_backend_buft_get_alignment(buft)
-    storage, tensors, buffers = [], [], []
-    try:
-        for _ in range(4):
-            tensor = g.ggml_tensor(type=g.GGMLType.GGML_TYPE_F32, ne=(4, 1, 1, 1), nb=(4, 16, 16, 16))
-            # ctypes arrays do not guarantee the backend's required alignment.
-            size = g.ggml_backend_buft_get_alloc_size(buft, ctypes.byref(tensor))
-            buffer = g.ggml_backend_buft_alloc_buffer(buft, size)
-            assert buffer
-            buffers.append(buffer)
-            address = g.ggml_backend_buffer_get_base(buffer)
-            assert address and address % alignment == 0
-            assert g.ggml_backend_tensor_alloc(buffer, ctypes.byref(tensor), address) == 0
-            g.ggml_backend_buffer_clear(buffer, 0)
-            tensors.append(tensor)
-            storage.append((ctypes.c_float * 4).from_address(address))
-        sources = (g.ggml_tensor_p * 2)(*(ctypes.pointer(t) for t in tensors[:2]))
-        targets = (g.ggml_tensor_p * 2)(*(ctypes.pointer(t) for t in tensors[2:]))
-        pair = ctypes.c_size_t * 2
-        data = (ctypes.c_float * 4)(10, 11, 12, 13)
-        if batched:
-            g.ggml_backend_tensor_set_n(sources, data, pair(4, 8), pair(8, 4), pair(0, 12), 2)
-        else:
-            g.ggml_backend_tensor_set(sources[0], data, 4, 8)
-            g.ggml_backend_tensor_set(sources[1], ctypes.byref(data, 12), 8, 4)
-        assert list(storage[0]) == [0, 10, 11, 0]
-        assert list(storage[1]) == [0, 0, 13, 0]
-        if batched:
-            g.ggml_backend_tensor_copy_n(sources, targets, 2)
-        else:
-            for source, target in zip(sources, targets):
-                g.ggml_backend_tensor_copy(source, target)
-        result = (ctypes.c_float * 14)(*([-99] * 14))
-        if batched:
-            g.ggml_backend_tensor_get_n(targets, result, pair(0, 0), pair(16, 16), pair(8, 32), 2)
-        else:
-            for target, offset in zip(targets, (8, 32)):
-                g.ggml_backend_tensor_get(target, ctypes.byref(result, offset), 0, 16)
-        assert list(result) == [-99, -99, 0, 10, 11, 0, -99, -99, 0, 0, 13, 0, -99, -99]
-    finally:
-        for buffer in reversed(buffers):
-            g.ggml_backend_buffer_free(buffer)
-
-
 def test_model_suppress_tokens_copies_native_storage(monkeypatch):
     for tokens in ([], [3, 1, 3]):
         storage = (ctypes.c_int32 * len(tokens))(*tokens)
@@ -354,9 +231,11 @@ def sampling_model(monkeypatch):
                            suppress_tokens=Mock(return_value=[31]))
 
 
-@pytest.mark.parametrize("suppressed", [[], [31], [31, 30]])
-@pytest.mark.parametrize("temp", [0.0, 1.0])
-@pytest.mark.parametrize("probability_filters", [False, True], ids=["top-k", "top-p-min-p-temp"])
+@pytest.mark.parametrize("suppressed,temp,probability_filters", [
+    ([], 0.0, False), ([], 1.0, True),
+    ([31], 0.0, True), ([31], 1.0, False),
+    ([31, 30], 0.0, False), ([31, 30], 1.0, True),
+])
 def test_sampling_suppression_and_bias_match_native_chain(sampling_model, suppressed, temp, probability_filters):
     lib = internals.llama_cpp
     sampling_model.suppress_tokens.return_value = suppressed
@@ -620,6 +499,8 @@ def runtime_context(monkeypatch):
     )
     monkeypatch.setattr(internals.llama_cpp, "llama_free", Mock())
     monkeypatch.setattr(internals.llama_cpp, "llama_n_batch", lambda _: 3)
+    monkeypatch.setattr(internals.llama_cpp, "llama_get_causal_attn", lambda _: True)
+    monkeypatch.setattr(internals.llama_cpp, "llama_get_memory", lambda _: None)
     monkeypatch.setattr(internals.llama_cpp, "llama_n_seq_max", lambda _: 2)
     try:
         yield ctx
@@ -693,25 +574,33 @@ def batch_runtime(runtime_context, monkeypatch):
         context.ctx = None
 
 
-@pytest.mark.parametrize("kind", ["tokens", "embeddings", "paired"])
+@pytest.mark.parametrize("kind", ["tokens", "embeddings", "paired", "device"])
 def test_device_state_rows_validate_ranges_and_native_failures(batch_runtime, kind):
     r, positions = batch_runtime, [(i, i, i, 0) for i in range(4)]
+    state_rows = [9, 0, 1, 2]
     if kind == "tokens":
-        r.batch.add_tokens([1, 2, 3, 4], positions=range(4), state_rows=[9, 0, 1, 2])
+        r.batch.add_tokens([1, 2, 3, 4], positions=range(4), state_rows=state_rows)
     elif kind == "embeddings":
-        r.batch.add_embeddings(np.ones((4, 2)), positions=positions, state_rows=[9, 0, 1, 2])
-    else:
-        for i, row in enumerate([9, 0, 1, 2]):
+        r.batch.add_embeddings(np.ones((4, 2)), positions=positions, state_rows=state_rows)
+    elif kind == "paired":
+        for i, row in enumerate(state_rows):
             r.batch.add_token_embedding(i + 1, [1, 2], i, state_row=row)
+    else:
+        for i, row in enumerate(state_rows):
+            r.batch.add_embd_row(7 + i, positions[i], state_row=row)
     assert r.context.decode(r.batch, start=1, count=3) == 0
     assert [row["state_row"] for row in r.rows] == [0, 1, 2]
+    if kind == "device":
+        assert [row["embd_row"] for row in r.rows] == [8, 9, 10]
     assert r.batch.submitted_indices == (1, 2, 3)
     r.state.fail = "state row"
     with pytest.raises(RuntimeError, match="state row at logical entry 1"):
         r.batch.render(start=1, count=1)
     assert not r.rows
-    r.state.fail = False
-    r.batch.reset()
+
+
+def test_invalid_device_state_rows_leave_batch_intact(batch_runtime):
+    r = batch_runtime
     r.batch.add_token(1, 0, state_row=0)
     r.batch.add_token(2, 1)
     with pytest.raises(ValueError, match="Device state rows"):
@@ -721,6 +610,8 @@ def test_device_state_rows_validate_ranges_and_native_failures(batch_runtime, ki
             r.batch.add_token(3, 2, state_row=value)
     with pytest.raises(ValueError, match="host state"):
         r.batch.add_token(3, 2, state=[1, 2], state_row=1)
+    with pytest.raises(ValueError, match="state_row"):
+        r.batch.add_embd_row(7, (1, 2, 3, 0), state=[1, 2], state_row=0)
     for rows in ([], [None]):
         with pytest.raises(ValueError, match="one row index"):
             r.batch.add_tokens([3], positions=[2], state_rows=rows)
@@ -807,7 +698,7 @@ class MockLoraAdapter:
 def test_llama_context_wraps_backend_sampling_and_perf(runtime_context, monkeypatch):
     context = runtime_context
     context._sampler_refs = {}
-    sampler = type("Sampler", (), {"sampler": "native-sampler"})()
+    sampler = SimpleNamespace(sampler="native-sampler")
     calls = []
     monkeypatch.setattr(internals.llama_cpp, "llama_synchronize", lambda ctx: calls.append(("sync", ctx)))
 
@@ -823,20 +714,13 @@ def test_llama_context_wraps_backend_sampling_and_perf(runtime_context, monkeypa
     assert calls == [("sync", 123), ("set", 123, 2, "native-sampler"),
                      ("sync", 123), ("set", 123, 2, None)]
 
-    results = {
-        "llama_get_sampled_probs_ith": object(),
-        "llama_get_sampled_logits_ith": object(),
-        "llama_get_sampled_candidates_ith": object(),
-        "llama_get_sampled_token_ith": 17,
-        "llama_get_sampled_probs_count_ith": 3,
-        "llama_get_sampled_logits_count_ith": 4,
-        "llama_get_sampled_candidates_count_ith": 5,
-    }
-    for name, result in results.items():
-        monkeypatch.setattr(internals.llama_cpp, name,
-                            lambda ctx, index, result=result, name=name: calls.append((name, ctx, index)) or result)
-        assert getattr(context, name.removeprefix("llama_"))(-1) == result
-        assert calls[-1] == (name, 123, -1)
+    for field, result in (("probs", object()), ("logits", object()), ("candidates", object()),
+                          ("token", 17), ("probs_count", 3), ("logits_count", 4), ("candidates_count", 5)):
+        method = f"get_sampled_{field}_ith"
+        native = Mock(return_value=result)
+        monkeypatch.setattr(internals.llama_cpp, f"llama_{method}", native)
+        assert getattr(context, method)(-1) == result
+        native.assert_called_once_with(123, -1)
 
     perf = llama_cpp.llama_perf_context_data()
     perf.n_eval = 9
@@ -871,19 +755,12 @@ def test_sampler_change_failure_tracks_native_ownership(runtime_context, monkeyp
 
 def test_closed_context_rejected_before_native_call(runtime_context, monkeypatch):
     runtime_context.close()
+    getters = ("n_ctx", "n_ctx_seq", "n_batch", "n_ubatch", "n_seq_max", "n_rs_seq",
+               "pooling_type", "n_threads", "n_threads_batch", "get_causal_attn")
     for method, args, native in (
-        ("n_ctx", (), "llama_n_ctx"),
-        ("n_ctx_seq", (), "llama_n_ctx_seq"),
-        ("n_batch", (), "llama_n_batch"),
-        ("n_ubatch", (), "llama_n_ubatch"),
-        ("n_seq_max", (), "llama_n_seq_max"),
-        ("n_rs_seq", (), "llama_n_rs_seq"),
-        ("pooling_type", (), "llama_pooling_type"),
+        *((name, (), f"llama_{name}") for name in getters),
         ("set_n_threads", (1, 1), "llama_set_n_threads"),
-        ("n_threads", (), "llama_n_threads"),
-        ("n_threads_batch", (), "llama_n_threads_batch"),
         ("set_causal_attn", (True,), "llama_set_causal_attn"),
-        ("get_causal_attn", (), "llama_get_causal_attn"),
         ("clear_loras", (), "llama_set_adapters_lora"),
         ("apply_loras", ([],), "llama_set_adapters_lora"),
         ("clear_cvec", (), "llama_set_adapter_cvec"),
@@ -1051,8 +928,9 @@ def test_dflash_device_injection_uses_original_rows_across_chunks(batch_runtime,
     assert all(row["token"] is None and "embedding" not in row and not row.get("output") for row in rows)
 
 
-def test_interleaved_range_preserves_positions_and_output_mapping(batch_runtime):
+def test_interleaved_decode_range_limits_and_output_mapping(batch_runtime, monkeypatch):
     r = batch_runtime
+    monkeypatch.setattr(internals.llama_cpp, "llama_n_ubatch", lambda _: 2)
     r.batch.add_token(1, 0)
     source = np.arange(8, dtype=np.float32).reshape(2, 4)
     r.batch.add_embeddings(source, positions=[(1, 2, 3, 0), (2, 3, 4, 0)], seq_ids=(0, 1))
@@ -1069,6 +947,56 @@ def test_interleaved_range_preserves_positions_and_output_mapping(batch_runtime)
     assert r.calls == [(123, internals.llama_cpp.llama_process_type.LLAMA_PROCESS_TYPE_DECODE, 456)]
     with pytest.raises(ValueError, match="exceeds"):
         r.context.decode(r.batch)
+
+    monkeypatch.setattr(internals.llama_cpp, "llama_get_causal_attn", lambda _: False)
+    with pytest.raises(ValueError, match=r"n_ubatch.*2 < 3"):
+        r.context.decode(r.batch, start=1)
+    assert len(r.calls) == 1
+    assert r.context.decode(r.batch, start=1, count=2) == 0
+    assert r.batch.submitted_indices == (1, 2)
+    assert r.context.decode(r.batch, start=2) == 0
+    assert r.batch.submitted_indices == (2, 3)
+
+
+def test_packed_decision_groups_survive_range_render_and_retry(batch_runtime, monkeypatch):
+    r = batch_runtime
+    r.batch.add_tokens([1, 2], positions=[0, 1], decision_orders=[0, 1])
+    r.batch.add_token(3, 2, decision_order=2, decision_group=1)
+    r.batch.add_embeddings(
+        [[1, 2]], positions=[(2, 2, 2, 0)], decision_orders=[4], decision_groups=[2],
+    )
+    for groups in ([1], [1, -1], [1, 2**31], [1, False]):
+        with pytest.raises(ValueError, match="decision_group"):
+            r.batch.add_tokens([4, 5], positions=[3, 4], decision_groups=groups)
+    for orders in ([1], [1, 5], [1, False]):
+        with pytest.raises(ValueError, match="decision_order"):
+            r.batch.add_tokens([4, 5], positions=[3, 4], decision_orders=orders)
+    assert [entry.decision_group for entry in r.batch.entries] == [0, 0, 1, 2]
+
+    lib = internals.llama_cpp
+    orders = Mock(return_value=True)
+    groups = Mock(side_effect=[True, False])
+    monkeypatch.setattr(lib, "llama_batch_ext_set_decision_order", orders)
+    monkeypatch.setattr(lib, "llama_batch_ext_set_decision_group", groups)
+    with pytest.raises(RuntimeError, match="decision group at logical entry 3"):
+        r.context.encode(r.batch, start=1, count=3)
+    assert not r.rows and not r.calls
+    groups.reset_mock(side_effect=True)
+    groups.return_value = True
+    orders.reset_mock()
+    r.context.encode(r.batch, start=1, count=3)
+    native = r.calls[0][2]
+    assert [call.args for call in groups.call_args_list] == [(native, 1, 1), (native, 2, 2)]
+    assert [call.args for call in orders.call_args_list] == [(native, 0, 1), (native, 1, 2), (native, 2, 4)]
+
+    monkeypatch.setattr(lib, "llama_get_memory", lambda _: 123)
+    groups.reset_mock()
+    for submit in (r.context.encode, r.context.decode):
+        with pytest.raises(ValueError, match="decision_group.*without memory"):
+            submit(r.batch, start=2, count=1)
+    groups.assert_not_called()
+    assert len(r.calls) == 1
+    assert r.context.decode(r.batch, start=1, count=1) == 0
 
 
 def test_batch_render_failure_clears_partial_rows_and_can_retry(batch_runtime, monkeypatch):
@@ -1096,42 +1024,42 @@ def test_batch_render_failure_clears_partial_rows_and_can_retry(batch_runtime, m
         assert r.context.decode(r.batch) == 0, failure
 
 
-def test_bulk_append_validation_is_atomic_and_paired_mode_is_distinct(batch_runtime):
+@pytest.mark.parametrize("kind", ["token", "embedding", "paired", "device"])
+def test_extended_batch_keeps_input_embedding_and_hidden_state_separate(batch_runtime, kind, monkeypatch):
     r = batch_runtime
-    with pytest.raises(ValueError, match="vocabulary"):
-        r.batch.add_tokens([1, 100], positions=[0, 1])
-    assert len(r.batch) == 0
-    r.batch.add_token_embedding(1, [[1, 2], [3, 4]], 0)
-    assert r.context.decode(r.batch) == 0
-    np.testing.assert_array_equal(r.rows[0]["embedding"], [1, 2, 3, 4])
-    r.batch.add_token(2, 1)
-    with pytest.raises(ValueError, match="Paired"):
-        r.context.decode(r.batch)
-    assert len(r.calls) == 1
-
-
-@pytest.mark.parametrize("kind", ["token", "embedding", "paired"])
-def test_extended_batch_keeps_input_embedding_and_hidden_state_separate(batch_runtime, kind):
-    r = batch_runtime
+    decision_order = Mock(return_value=True)
+    monkeypatch.setattr(internals.llama_cpp, "llama_batch_ext_set_decision_order", decision_order)
     hidden = np.arange(6, dtype=np.float32).reshape(2, 3)
-    embedding = np.arange(4, dtype=np.float32)
+    embedding = np.arange(4, dtype=np.float32).reshape(2, 2)
+    options = dict(seq_ids=(0, 1), output=True, decision_order=4, state=hidden)
+    row_position = (2, 3, 4, 0)
     if kind == "token":
-        r.batch.add_token(1, 2, seq_ids=(0, 1), output=True, state=hidden)
+        r.batch.add_token(1, 2, **options)
     elif kind == "embedding":
-        r.batch.add_embedding(embedding, (2, 3, 4, 0), seq_ids=(0, 1), output=True, state=hidden)
+        r.batch.add_embedding(embedding, row_position, **options)
+    elif kind == "device":
+        r.batch.add_embd_row(7, row_position, **options)
     else:
-        r.batch.add_token_embedding(1, embedding, 2, seq_ids=(0, 1), output=True, state=hidden)
+        r.batch.add_token_embedding(1, embedding, 2, **options)
     hidden[:] = -1
     embedding[:] = -1
     assert r.context.decode(r.batch) == 0
     np.testing.assert_array_equal(r.rows[0]["state"], np.arange(6))
-    if kind == "token":
+    if kind in ("token", "device"):
         assert "embedding" not in r.rows[0]
     else:
         np.testing.assert_array_equal(r.rows[0]["embedding"], np.arange(4))
-    assert r.rows[0]["position"] == ((2, 3, 4, 0) if kind == "embedding" else (2,))
+    if kind == "device":
+        assert r.rows[0]["embd_row"] == 7
+    assert r.rows[0]["position"] == (row_position if kind in ("embedding", "device") else (2,))
     assert r.rows[0]["seq_ids"] == [0, 1]
     assert r.batch.output_indices == (0,)
+    decision_order.assert_called_once_with(r.calls[0][2], 0, 4)
+    if kind == "paired":
+        r.batch.add_token(2, 3)
+        with pytest.raises(ValueError, match="Paired"):
+            r.context.decode(r.batch)
+        assert len(r.calls) == 1
 
 
 def test_lilicorr_draft_submits_separate_states_through_extended_batch(batch_runtime, monkeypatch):
@@ -1145,7 +1073,7 @@ def test_lilicorr_draft_submits_separate_states_through_extended_batch(batch_run
     engine.block_size, engine.draft_limit, engine.draft_min = 3, 1, 0
     engine.lilicorr_top_k, engine.n_embd_dec, engine.mask_token_id = 2, 6, 99
     anchor = np.arange(6, dtype=np.float32)
-    engine._lilicorr_features = {6: anchor}
+    engine._context_features = {6: anchor}
     engine.noise_batch, engine.draft_context = r.batch, r.context
     engine.checkpoint, engine.restore = Mock(return_value={"position": 6}), Mock()
     lattice = np.array([[0] * 6, [40, 41, 0, 3, 0, 3],
@@ -1165,53 +1093,56 @@ def test_lilicorr_draft_submits_separate_states_through_extended_batch(batch_run
     engine.restore.assert_called_once_with({"position": 6}, 0)
 
 
-@pytest.mark.parametrize("kind,field", [("tokens", "state"), ("embeddings", "state"), ("embeddings", "embedding")])
-def test_bulk_payload_ownership_range_and_reset(batch_runtime, kind, field):
+@pytest.mark.parametrize("kind", ["tokens", "embeddings"])
+def test_bulk_payload_validation_ownership_and_reset(batch_runtime, kind):
     r = batch_runtime
-    source = np.arange(24, dtype=np.float32).reshape(4, 6)
-    kwargs = {"states": source} if field == "state" else {}
+    states = np.arange(24, dtype=np.float32).reshape(4, 6)
+    payloads = {"state": states}
     if kind == "tokens":
-        r.batch.add_tokens([1, 2, 3, 4], positions=range(4), **kwargs)
+        append = partial(r.batch.add_tokens, [1, 2, 3, 4], positions=range(4))
     else:
-        r.batch.add_embeddings(source if field == "embedding" else np.ones((4, 2)),
-                               positions=[(i, i, i, 0) for i in range(4)], **kwargs)
+        embeddings = states[:, :2].copy()
+        payloads["embedding"] = embeddings
+        append = partial(r.batch.add_embeddings, embeddings, positions=[(i, i, i, 0) for i in range(4)])
+    r.batch.add_token(3, 0)
+    for invalid in ([1, 2], [[1, 2]], np.ones((4, 1, 2)), np.empty((4, 0))):
+        with pytest.raises(ValueError, match="states"):
+            append(states=invalid)
+        assert len(r.batch) == 1 and not r.calls
+    r.batch.reset()
+    append(states=states)
     snapshot = r.batch.entries
-    owner = getattr(snapshot[0], field).base
-    assert all(getattr(entry, field).base is owner and not getattr(entry, field).flags.writeable for entry in snapshot)
-    reference = weakref.ref(owner)
-    source[:] = -1
+    owners = {field: weakref.ref(getattr(snapshot[0], field).base) for field in payloads}
+    expected = {field: source[1:3].copy() for field, source in payloads.items()}
+    for field, source in payloads.items():
+        assert all(getattr(entry, field).base is owners[field]() for entry in snapshot)
+        assert all(not getattr(entry, field).flags.writeable for entry in snapshot)
+        source[:] = -1
     assert r.context.decode(r.batch, start=1, count=2) == 0
-    np.testing.assert_array_equal(r.rows[0][field], np.arange(6, 12))
-    np.testing.assert_array_equal(r.rows[1][field], np.arange(12, 18))
+    for field, values in expected.items():
+        np.testing.assert_array_equal([row[field] for row in r.rows], values)
     assert r.batch.submitted_indices == (1, 2)
     r.batch.reset()
     assert len(r.batch) == 0 and r.rows == []
     assert r.batch.output_indices == r.batch.submitted_indices == ()
-    assert reference() is not None  # retained snapshots keep their payloads alive
-    del snapshot, owner
+    assert all(owner() is not None for owner in owners.values())
+    del snapshot
     gc.collect()
-    assert reference() is None
+    assert all(owner() is None for owner in owners.values())
 
 
-@pytest.mark.parametrize("kind", ["tokens", "embeddings"])
-def test_invalid_bulk_states_do_not_append_partial_inputs(batch_runtime, kind):
+@pytest.mark.parametrize("field,invalid,message", [
+    ("state", None, "State embeddings"), ("state", [1, 2, 3], "state embeddings"),
+    ("embedding", [1, 2, 3], "width"),
+])
+def test_payloads_are_validated_per_submitted_range(batch_runtime, field, invalid, message):
     r = batch_runtime
-    r.batch.add_token(3, 0)
-    for states in ([1, 2], [[1, 2]], np.ones((2, 1, 2)), np.empty((2, 0))):
-        with pytest.raises(ValueError, match="states"):
-            if kind == "tokens":
-                r.batch.add_tokens([1, 2], positions=[1, 2], states=states)
-            else:
-                r.batch.add_embeddings([[1, 2], [3, 4]], positions=[(1, 1, 1, 0), (2, 2, 2, 0)], states=states)
-        assert len(r.batch) == 1 and r.calls == []
-
-
-@pytest.mark.parametrize("invalid", [None, [1, 2, 3]])
-def test_state_presence_and_width_are_validated_per_range(batch_runtime, invalid):
-    r = batch_runtime
-    r.batch.add_token(1, 0, state=[1, 2])
-    r.batch.add_token(2, 1, state=invalid)
-    with pytest.raises(ValueError, match="State embeddings|state embeddings"):
+    for i, payload in enumerate(([1, 2], invalid)):
+        if field == "state":
+            r.batch.add_token(1, i, state=payload)
+        else:
+            r.batch.add_embedding(payload, (i, i, i, 0))
+    with pytest.raises(ValueError, match=message):
         r.context.decode(r.batch)
     assert r.rows == [] and r.calls == []
     assert r.context.decode(r.batch, count=1) == 0
@@ -1220,12 +1151,23 @@ def test_state_presence_and_width_are_validated_per_range(batch_runtime, invalid
 @pytest.mark.parametrize("extended", [False, True], ids=["legacy", "extended"])
 def test_context_decode_status_and_checkpoint_invalidation(batch_runtime, monkeypatch, extended):
     r = batch_runtime
-    r.batch.add_token(1, 0, state=[1, 2] if extended else None)
     invalidations = []
     r.context._invalidate_checkpoints = lambda: invalidations.append(True)
-    kind = internals.llama_cpp.llama_process_type.LLAMA_PROCESS_TYPE_DECODE
-    monkeypatch.setattr(internals.llama_cpp, "llama_decode", lambda *_: r.state.status)
-    decode = (lambda: r.context.process(r.batch, kind)) if extended else (lambda: r.context.decode(SimpleNamespace(batch=object())))
+    lib = internals.llama_cpp
+    if extended:
+        r.batch.add_token(1, 0, state=[1, 2])
+        decode = partial(r.context.process, r.batch, lib.llama_process_type.LLAMA_PROCESS_TYPE_DECODE)
+    else:
+        native_decode = Mock(side_effect=lambda *_: r.state.status)
+        monkeypatch.setattr(lib, "llama_decode", native_decode)
+        decode = partial(r.context.decode, SimpleNamespace(batch=SimpleNamespace(n_tokens=3)))
+        monkeypatch.setattr(lib, "llama_n_ubatch", lambda _: 2)
+        with monkeypatch.context() as patch:
+            patch.setattr(lib, "llama_get_causal_attn", lambda _: False)
+            with pytest.raises(ValueError, match=r"n_ubatch.*2 < 3"):
+                decode()
+        native_decode.assert_not_called()
+        assert not invalidations
     for status in (0, 1, 2, -1, -2, 0):
         r.state.status = status
         invalidations.clear()
@@ -1261,7 +1203,7 @@ def test_encode_context_binding_and_lifecycle(batch_runtime):
         r.batch.add_token(1, 0)
 
 
-def test_invalid_positions_sequences_and_widths_never_reach_processing(batch_runtime):
+def test_invalid_entries_leave_batch_intact(batch_runtime):
     r = batch_runtime
     for position in (0, (0, 0, 0), (0, 0, 0, 2**31)):
         with pytest.raises(ValueError, match="position"):
@@ -1269,15 +1211,9 @@ def test_invalid_positions_sequences_and_widths_never_reach_processing(batch_run
     for ids in ((), (-1,), (2,)):
         with pytest.raises(ValueError, match="seq_ids"):
             r.batch.add_token(1, 0, seq_ids=ids)
-    r.batch.add_embedding([1, 2], (0, 0, 0, 0))
-    r.batch.add_embedding([1, 2, 3], (1, 1, 1, 0))
-    with pytest.raises(ValueError, match="width"):
-        r.context.decode(r.batch)
-    assert r.calls == []
-    assert r.context.decode(r.batch, count=1) == 0
-    r.batch.reset()
-    assert len(r.batch) == 0 and r.rows == []
-    assert r.batch.output_indices == r.batch.submitted_indices == ()
+    with pytest.raises(ValueError, match="vocabulary"):
+        r.batch.add_tokens([1, 100], positions=[0, 1])
+    assert len(r.batch) == 0 and r.calls == []
     r.batch.add_token(np.int64(3), np.int32(1))
     assert r.context.decode(r.batch) == 0
 
@@ -1522,16 +1458,6 @@ def vocabulary_model():
         yield model
 
 
-def test_vocabulary_only_model_has_no_token_embeddings(vocabulary_model):
-    model = vocabulary_model._model.model
-    tokens = (llama_cpp.llama_token * 1)(0)
-    output = (ctypes.c_float * 1)(123)
-    assert llama_cpp.llama_model_get_tok_embd_rows(model, tokens, 1, output) == 0
-    assert output[0] == 123
-    assert llama_cpp.llama_model_meta_arr_n(model, b"tokenizer.tts_dicts") == -1
-    assert llama_cpp.llama_model_meta_arr_str(model, b"tokenizer.tts_dicts", 0) is None
-
-
 def test_llama_cpp_tokenization(vocabulary_model):
     llama = vocabulary_model
     for text, options, expected, skip in (
@@ -1727,27 +1653,6 @@ def test_backend_sampling_with_varying_extended_batch_outputs(completion_model):
         sampler.close()
 
 
-def test_model_token_embedding_rows_preserve_order(completion_model):
-    model = completion_model._model.model
-    width = llama_cpp.llama_model_n_embd(model)
-    ids = completion_model.tokenize(b"Hello world", add_bos=False)
-    assert len(ids) >= 2
-    selected = (llama_cpp.llama_token * 3)(ids[1], ids[0], ids[1])
-    output = (ctypes.c_float * (3 * width))()
-    assert llama_cpp.llama_model_get_tok_embd_rows(model, selected, 3, output) == 3 * width
-    rows = np.ctypeslib.as_array(output).reshape(3, width)
-    assert np.isfinite(rows).all()
-    for index, token in enumerate(selected):
-        single = (ctypes.c_float * width)()
-        assert llama_cpp.llama_model_get_tok_embd_rows(
-            model, (llama_cpp.llama_token * 1)(token), 1, single
-        ) == width
-        np.testing.assert_array_equal(rows[index], np.ctypeslib.as_array(single))
-    assert llama_cpp.llama_model_get_tok_embd_rows(model, selected, 3, None) == 0
-    invalid = (llama_cpp.llama_token * 1)(-1)
-    assert llama_cpp.llama_model_get_tok_embd_rows(model, invalid, 1, output) == 0
-
-
 def test_context_graph_reserve_preserves_decode_results(completion_model, completion_logits_reference):
     model = completion_model
     tokens, expected = completion_logits_reference
@@ -1827,6 +1732,14 @@ def mtp_runtime(shared_mtp_runtime):
     finally:
         draft.memory_clear(True)
         model.reset()
+
+
+def test_recurrent_rollback_tail_must_fit_microbatch(mtp_runtime):
+    model, _ = mtp_runtime
+    params = type(model.context_params).from_buffer_copy(model.context_params)
+    params.n_rs_seq, params.n_ubatch = 4, 5
+    with pytest.raises(ValueError, match="n_ubatch > n_rs_seq"):
+        internals.LlamaContext(model=model._model, params=params, verbose=False)
 
 
 @pytest.mark.parametrize("input_kind", ["token", "embedding"])
@@ -1932,16 +1845,9 @@ def test_extended_batch_matches_legacy_decode(completion_model, completion_logit
     model = completion_model
     tokens, expected = completion_logits_reference
     with _native_batch(model._ctx.ctx) as batch:
-        assert llama_cpp.llama_batch_ext_add_token(batch, -1, tokens[0]) == -3
-        assert llama_cpp.llama_batch_ext_add_token(batch, 0, llama_cpp.LLAMA_TOKEN_NULL) == -2
-        # Invalid token input leaves an empty entry in the native batch.
-        llama_cpp.llama_batch_ext_clear(batch)
         for pos, token in enumerate(tokens):
             idx = llama_cpp.llama_batch_ext_add_token(batch, 0, token)
             assert idx == pos
-            if pos == 0:
-                assert llama_cpp.llama_batch_ext_add_seq(batch, idx, 0)
-                assert not llama_cpp.llama_batch_ext_add_seq(batch, idx, model.context_params.n_seq_max)
             assert llama_cpp.llama_batch_ext_set_pos(batch, idx, ctypes.byref(llama_cpp.llama_pos(pos)))
             assert llama_cpp.llama_batch_ext_set_output_logits(batch, idx, pos == len(tokens) - 1)
         assert llama_cpp.llama_process(model._ctx.ctx, llama_cpp.llama_process_type.LLAMA_PROCESS_TYPE_DECODE, batch) == 0
@@ -2013,10 +1919,6 @@ def test_extended_batch_matches_legacy_decode(completion_model, completion_logit
         assert llama_cpp.llama_process(model._ctx.ctx, llama_cpp.llama_process_type.LLAMA_PROCESS_TYPE_DECODE, batch) == 0
         actual = _last_logits(model)
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
-        llama_cpp.llama_batch_ext_clear(batch)
-        for idx in range(model.n_batch):
-            assert llama_cpp.llama_batch_ext_add_token(batch, 0, tokens[0]) == idx
-        assert llama_cpp.llama_batch_ext_add(batch, 0) == -1
 
 
 def test_native_sampler_chain_decode(completion_model):

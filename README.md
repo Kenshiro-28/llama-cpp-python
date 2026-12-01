@@ -632,7 +632,7 @@ python examples/low_level_api/generate.py -m path/to/model.gguf -p "Explain why 
 
 Run an example with `-h` for its complete options. The shared runtime
 demonstrates the current model/context lifecycle, vocabulary-based
-tokenization, `llama_batch` decoding, sampler chains, dynamic backend loading,
+tokenization, `llama_batch_ext` decoding, sampler chains, dynamic backend loading,
 and native logging configuration.
 
 Managed internal builders are available in `llama_cpp._internals`:
@@ -1098,15 +1098,16 @@ source based on the model and workload:
 | Mode | `SpeculativeType` | Draft source | MTMD chat support |
 |---|---|---|---|
 | MTP | `DRAFT_MTP` | Target NextN/MTP heads or a compatible external MTP GGUF | Image chat validated with Qwen3.5-9B-MTP |
-| DFlash family | `DRAFT_DFLASH` | Native loader selects the external DFlash, DFlash2, DSpark, or LiliCorr head | Not supported |
-| DFlash2 / LiliCorr | `DRAFT_DFLASH2` / `DRAFT_LILICORR` | Explicit selector/scorer head selection; must match the loaded sidecar | Not supported |
-| DSpark | `DRAFT_DSPARK` | External DFlash-family GGUF with Markov/confidence heads | Not supported |
+| DFlash family | `DRAFT_DFLASH` | Native loader selects the external DFlash, DFlash2, DSpark, or LiliCorr head | MTMD target-layer capture |
+| DFlash2 / LiliCorr | `DRAFT_DFLASH2` / `DRAFT_LILICORR` | Explicit selector/scorer head selection; must match the loaded sidecar | MTMD target-layer capture |
+| DSpark | `DRAFT_DSPARK` | External DFlash-family GGUF with Markov/confidence heads | Image chat validated with Inkling 2 Mini |
 | N-gram K | `NGRAM_MAP_K` | Previous matching positions in verified token history | Supports MTMD-prefilled prompts |
 | N-gram K4V | `NGRAM_MAP_K4V` | Up to four cached continuations per n-gram key | Supports MTMD-prefilled prompts |
 
 MTP consumes each decoded media batch through an MTMD callback. N-gram engines
 use the completed prefill and stop proposals before negative media ledger IDs.
-DFlash-family embedding processing is available through the lower-level API.
+DFlash-family engines receive captured target-layer features from each decoded
+MTMD batch.
 
 Eagle3, draft-simple, and the other n-gram variants appear in
 `SpeculativeType` for `llama.cpp` API compatibility but do not yet have Python
@@ -1432,6 +1433,8 @@ Below are the supported multi-modal models and their respective chat handlers (P
 | [lfm2-vl](https://huggingface.co/LiquidAI/LFM2-VL-3B-GGUF) | `LFM2VLChatHandler` | `lfm2-vl` |
 | [lfm2.5-vl](https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF) | `LFM25VLChatHandler` | `lfm2.5-vl` |
 | [deepseek-ocr](https://huggingface.co/JamePeng2023/DeepSeek-OCR-2-GGUF) | `MTMDChatHandler` | `None` |
+| [MiniCPM-OCR 1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0-gguf) | `GenericMTMDChatHandler` | `None` |
+| [Inkling 2 Mini](https://huggingface.co/JamePeng2023/Inkling-2-Mini-GGUF) | `GenericMTMDChatHandler` | `None` |
 | [mineru2.5-pro](https://huggingface.co/JamePeng2023/MinerU2.5-Pro-2605-1.2B-GGUF) | `Qwen25VLChatHandler` | `qwen2.5-vl` |
 | [paddleocr-vl-1.5](https://huggingface.co/JamePeng2023/PaddleOCR-VL-1.5-GGUF) | `PaddleOCRChatHandler` | `paddleocr` |
 | [qwen2.5-vl](https://huggingface.co/unsloth/Qwen2.5-VL-3B-Instruct-GGUF) | `Qwen25VLChatHandler` | `qwen2.5-vl` |
@@ -1441,6 +1444,15 @@ Below are the supported multi-modal models and their respective chat handlers (P
 | [qwen3.6](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `Qwen35ChatHandler` | `qwen3.6` |
 | [qwen3.8](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | `GenericMTMDChatHandler` | `qwen3.8` |
 | [step3-vl](https://huggingface.co/JamePeng2023/Step3-VL-10B-GGUF) | `Step3VLChatHandler` | `step3-vl` |
+
+For Inkling 2 Mini image chat, load the target GGUF with its matching vision
+projector and leave `chat_format` unset to use the embedded template. For a
+runnable example with optional DFlash2 or DSpark speculative decoding, see the
+[Inkling 2 Mini image chat guide](docs/wiki/examples/vision/vision-inkling2.md).
+
+For MiniCPM-OCR 1.0, pass the main GGUF and its matching `mmproj` to `Llama`
+and leave `chat_format` unset to use the model's embedded template. To transcribe
+an image, send an `image_url` content part followed by the text prompt `Text Recognition:`.
 
 The table identifies known handlers, not a guarantee that every listed model
 supports every modality. The loaded `mmproj` determines image/audio capability,

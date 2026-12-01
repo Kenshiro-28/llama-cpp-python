@@ -209,6 +209,13 @@ class GGMLType(enum.IntEnum):
     GGML_TYPE_COUNT = 44
 
 
+# GGML_API bool ggml_needs_scale(enum ggml_type type);
+@ggml_base_function("ggml_needs_scale", [ctypes.c_int], ctypes.c_bool, required=False)
+def ggml_needs_scale(type: int, /) -> bool:
+    """Return whether matrix multiplication requires a separate scale for this weight type."""
+    ...
+
+
 class ggml_fp8_e4m3_t(ctypes.Structure):
     """OCP FP8 E4M3 storage; bits are not a Python floating-point value."""
 
@@ -418,6 +425,7 @@ class GGMLFType(enum.IntEnum):
 
 #     GGML_OP_GLU,
 #     GGML_OP_SLEEP,
+#     GGML_OP_SIGMOID_BACK,
 
 #     GGML_OP_COUNT,
 # };
@@ -532,7 +540,8 @@ class GGML_OP(enum.IntEnum):
     GGML_OP_GLU = 98
 
     GGML_OP_SLEEP = 99
-    GGML_OP_COUNT = 100
+    GGML_OP_SIGMOID_BACK = 100
+    GGML_OP_COUNT = 101
 
 # enum ggml_unary_op {
 #     GGML_UNARY_OP_ABS,
@@ -799,6 +808,14 @@ def ggml_sleep(ctx: ggml_context_p, a: ggml_tensor_p, us: int) -> ggml_tensor_p:
     """Create a view that waits for us microseconds after a has executed."""
     ...
 
+
+# GGML_API struct ggml_tensor * ggml_sigmoid_back(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b);
+@ggml_base_function("ggml_sigmoid_back", [ggml_context_p, ggml_tensor_p, ggml_tensor_p], ggml_tensor_p)
+def ggml_sigmoid_back(ctx: ggml_context_p, a: ggml_tensor_p, b: ggml_tensor_p) -> ggml_tensor_p:
+    """Build the sigmoid backward operation from the upstream gradient a and forward input b."""
+    ...
+
+
 ggml_tensor._fields_ = [
         ("type", ctypes.c_int),
         ("buffer", ctypes.c_void_p),
@@ -817,6 +834,42 @@ ggml_tensor._fields_ = [
 ]
 
 
+# GGML_API struct ggml_tensor * ggml_mul_mat_ext(
+#         struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b,
+#         struct ggml_tensor * scale_weight, struct ggml_tensor * scale_activations);
+@ggml_base_function(
+    "ggml_mul_mat_ext", [ggml_context_p] + [ggml_tensor_p] * 4, ggml_tensor_p, required=False,
+)
+def ggml_mul_mat_ext(ctx, a, b, scale_weight, scale_activations):
+    """Build a matrix product with an F32 scalar or per-output-channel weight scale.
+
+    Pass None for an unused scale. Weights for which ggml_needs_scale is true
+    require scale_weight. The optional activation scale is an F32 scalar.
+    """
+    ...
+
+
+# GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
+#         struct ggml_context * ctx, struct ggml_tensor * as, struct ggml_tensor * b,
+#         struct ggml_tensor * ids, struct ggml_tensor * scale_weight,
+#         struct ggml_tensor * scale_activations);
+@ggml_base_function(
+    "ggml_mul_mat_id_ext", [ggml_context_p] + [ggml_tensor_p] * 5, ggml_tensor_p, required=False,
+)
+def ggml_mul_mat_id_ext(ctx, experts, b, ids, scale_weight, scale_activations):
+    """Build a matrix product with experts selected by I32 ids.
+
+    F32 weight scales may be scalar, per expert, or per output channel and expert.
+    Weights for which ggml_needs_scale is true require scale_weight. The optional
+    F32 activation scale may be scalar or per expert. Pass None for unused scales.
+    """
+    ...
+
+
+# GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
+#         struct ggml_context * ctx, struct ggml_tensor * q, struct ggml_tensor * k,
+#         struct ggml_tensor * v, struct ggml_tensor * mask, struct ggml_tensor * kv_rows,
+#         float scale, float max_bias, float logit_softcap);
 @ggml_base_function(
     "ggml_flash_attn_ext_rows",
     [ggml_context_p, ggml_tensor_p, ggml_tensor_p, ggml_tensor_p,
@@ -831,6 +884,55 @@ def ggml_flash_attn_ext_rows(ctx, q, k, v, mask, kv_rows, scale, max_bias, logit
     The caller owns the context and must supply compatible tensor shapes.
     """
     ...
+
+# GGML_API void ggml_flash_attn_ext_set_sinks(struct ggml_tensor * a, struct ggml_tensor * sinks);
+@ggml_base_function("ggml_flash_attn_ext_set_sinks", [ggml_tensor_p] * 2, None, required=False)
+def ggml_flash_attn_ext_set_sinks(a, sinks):
+    """Set one F32 attention sink per query head, or pass None to clear the sinks."""
+    ...
+
+
+# GGML_API void ggml_flash_attn_ext_set_bias(struct ggml_tensor * a,
+#         struct ggml_tensor * bias, struct ggml_tensor * bias_idxs);
+@ggml_base_function("ggml_flash_attn_ext_set_bias", [ggml_tensor_p] * 3, None, required=False)
+def ggml_flash_attn_ext_set_bias(a, bias, bias_idxs):
+    """Set an F32 bias table with I32 indices, or pass None for both to clear it.
+
+    The current native implementation asserts if a bias is supplied without indices.
+    """
+    ...
+
+
+# GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
+#         "use ggml_flash_attn_ext_bias_is_indexed instead");
+@ggml_base_function("ggml_flash_attn_ext_has_indexed_bias", [ggml_tensor_p], ctypes.c_bool)
+def ggml_flash_attn_ext_has_indexed_bias(a):
+    """Return whether a flash-attention node uses an indexed bias table.
+
+    Deprecated by GGML. Its replacement, ggml_flash_attn_ext_bias_is_indexed,
+    is an internal static inline helper in ggml-impl.h.
+    """
+    ...
+
+
+# GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(struct ggml_tensor * a,
+#         struct ggml_tensor * bias, struct ggml_tensor * bias_idxs), "use ggml_flash_attn_ext_set_bias instead");
+@ggml_base_function("ggml_flash_attn_ext_add_indexed_bias", [ggml_tensor_p] * 3, None)
+def ggml_flash_attn_ext_add_indexed_bias(a, table, indices):
+    """Deprecated by GGML. Use ggml_flash_attn_ext_set_bias on newer builds."""
+    ...
+
+
+# GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(struct ggml_context * ctx,
+#         struct ggml_tensor * q, struct ggml_tensor * k, struct ggml_tensor * v,
+#         struct ggml_tensor * g, struct ggml_tensor * beta, struct ggml_tensor * state,
+#         struct ggml_tensor * pend_k, struct ggml_tensor * pend_v,
+#         struct ggml_tensor * pend_gb, struct ggml_tensor * n_rep, bool keep);
+@ggml_base_function("ggml_gated_delta_net_ext", [ggml_context_p] + [ggml_tensor_p] * 10 + [ctypes.c_bool], ggml_tensor_p)
+def ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, keep):
+    """Build gated delta attention with all four replay tensors or None for each."""
+    ...
+
 
 # // Abort callback
 # // If not NULL, called before ggml computation
@@ -900,6 +1002,98 @@ def ggml_set_zero(
     Memset tensor data to zero
     """
     ...
+
+
+# enum ggml_op_pool {
+#     GGML_OP_POOL_MAX,
+#     GGML_OP_POOL_AVG,
+#     GGML_OP_POOL_COUNT,
+# };
+class GGMLOpPool(enum.IntEnum):
+    GGML_OP_POOL_MAX = 0
+    GGML_OP_POOL_AVG = 1
+    GGML_OP_POOL_COUNT = 2
+
+
+# enum ggml_scale_mode {
+#     GGML_SCALE_MODE_NEAREST  = 0,
+#     GGML_SCALE_MODE_BILINEAR = 1,
+#     GGML_SCALE_MODE_BICUBIC  = 2,
+#     GGML_SCALE_MODE_COUNT = 3
+# };
+class GGMLScaleMode(enum.IntEnum):
+    GGML_SCALE_MODE_NEAREST = 0
+    GGML_SCALE_MODE_BILINEAR = 1
+    GGML_SCALE_MODE_BICUBIC = 2
+    GGML_SCALE_MODE_COUNT = 3
+
+
+# enum ggml_scale_flag {
+#     GGML_SCALE_FLAG_ALIGN_CORNERS = (1 << 8),
+#     GGML_SCALE_FLAG_ANTIALIAS     = (1 << 9),
+# };
+class GGMLScaleFlag(enum.IntFlag):
+    GGML_SCALE_FLAG_ALIGN_CORNERS = 1 << 8
+    GGML_SCALE_FLAG_ANTIALIAS = 1 << 9
+
+
+# enum ggml_sort_order {
+#     GGML_SORT_ORDER_ASC,
+#     GGML_SORT_ORDER_DESC,
+# };
+class GGMLSortOrder(enum.IntEnum):
+    GGML_SORT_ORDER_ASC = 0
+    GGML_SORT_ORDER_DESC = 1
+
+
+# enum ggml_sched_priority {
+#     GGML_SCHED_PRIO_LOW = -1,
+#     GGML_SCHED_PRIO_NORMAL,
+#     GGML_SCHED_PRIO_MEDIUM,
+#     GGML_SCHED_PRIO_HIGH,
+#     GGML_SCHED_PRIO_REALTIME
+# };
+class GGMLSchedPriority(enum.IntEnum):
+    GGML_SCHED_PRIO_LOW = -1
+    GGML_SCHED_PRIO_NORMAL = 0
+    GGML_SCHED_PRIO_MEDIUM = 1
+    GGML_SCHED_PRIO_HIGH = 2
+    GGML_SCHED_PRIO_REALTIME = 3
+
+
+# // ====== gguf.h ======
+
+# enum gguf_type {
+#     GGUF_TYPE_UINT8   = 0,
+#     GGUF_TYPE_INT8    = 1,
+#     GGUF_TYPE_UINT16  = 2,
+#     GGUF_TYPE_INT16   = 3,
+#     GGUF_TYPE_UINT32  = 4,
+#     GGUF_TYPE_INT32   = 5,
+#     GGUF_TYPE_FLOAT32 = 6,
+#     GGUF_TYPE_BOOL    = 7,
+#     GGUF_TYPE_STRING  = 8,
+#     GGUF_TYPE_ARRAY   = 9,
+#     GGUF_TYPE_UINT64  = 10,
+#     GGUF_TYPE_INT64   = 11,
+#     GGUF_TYPE_FLOAT64 = 12,
+#     GGUF_TYPE_COUNT,       // marks the end of the enum
+# };
+class GGUFType(enum.IntEnum):
+    GGUF_TYPE_UINT8 = 0
+    GGUF_TYPE_INT8 = 1
+    GGUF_TYPE_UINT16 = 2
+    GGUF_TYPE_INT16 = 3
+    GGUF_TYPE_UINT32 = 4
+    GGUF_TYPE_INT32 = 5
+    GGUF_TYPE_FLOAT32 = 6
+    GGUF_TYPE_BOOL = 7
+    GGUF_TYPE_STRING = 8
+    GGUF_TYPE_ARRAY = 9
+    GGUF_TYPE_UINT64 = 10
+    GGUF_TYPE_INT64 = 11
+    GGUF_TYPE_FLOAT64 = 12
+    GGUF_TYPE_COUNT = 13
 
 
 # // ====== ggml-opt.h ======
@@ -1613,6 +1807,8 @@ class GGMLBackendDevType(enum.IntEnum):
 #     bool events;
 #     // mmap is supported for loading
 #     bool mmap_support;
+#     // set_tensor_async from host memory can be ordered with the graph computation and can therefore be faster than a blocking write
+#     bool fast_async_host_input;
 # };
 class GGMLBackendDevCaps(ctypes.Structure):
     _fields_ = [
@@ -1621,6 +1817,7 @@ class GGMLBackendDevCaps(ctypes.Structure):
         ("buffer_from_host_ptr", ctypes.c_bool),
         ("events", ctypes.c_bool),
         ("mmap_support", ctypes.c_bool),
+        ("fast_async_host_input", ctypes.c_bool),
     ]
 
 # // all the device properties
@@ -1947,6 +2144,27 @@ def ggml_backend_load_all_from_path(dir_path: ctypes.c_char_p):
 
 # // Meta backend
 # Meta split axis is an enum (C int); the returned string is owned by ggml.
+# enum ggml_backend_meta_split_axis {
+#     GGML_BACKEND_SPLIT_AXIS_0 = 0,
+#     GGML_BACKEND_SPLIT_AXIS_1 = 1,
+#     GGML_BACKEND_SPLIT_AXIS_2 = 2,
+#     GGML_BACKEND_SPLIT_AXIS_3 = 3,
+#     GGML_BACKEND_SPLIT_AXIS_MIRRORED = 10, // all values on all backends
+#     GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
+#     GGML_BACKEND_SPLIT_AXIS_NONE    = 98,
+#     GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
+# };
+class GGMLBackendMetaSplitAxis(enum.IntEnum):
+    GGML_BACKEND_SPLIT_AXIS_0 = 0
+    GGML_BACKEND_SPLIT_AXIS_1 = 1
+    GGML_BACKEND_SPLIT_AXIS_2 = 2
+    GGML_BACKEND_SPLIT_AXIS_3 = 3
+    GGML_BACKEND_SPLIT_AXIS_MIRRORED = 10
+    GGML_BACKEND_SPLIT_AXIS_PARTIAL = 11
+    GGML_BACKEND_SPLIT_AXIS_NONE = 98
+    GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99
+
+
 # GGML_API const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis split_axis);
 @ggml_base_function("ggml_backend_meta_split_axis_name", [ctypes.c_int], ctypes.c_char_p)
 def ggml_backend_meta_split_axis_name(split_axis):
