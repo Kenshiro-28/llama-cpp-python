@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 import threading
 import struct
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from operator import attrgetter
 
 import pytest
@@ -49,7 +49,7 @@ def chat_prefill(make_handler, monkeypatch):
         [1, 2, -9, -9], [(2, 4, object(), 1, -9)], object(), []
     ))
     ctx = SimpleNamespace(
-        ctx=object(), memory_seq_rm=Mock(return_value=True),
+        ctx=object(), has_active_adapters=lambda: False, memory_seq_rm=Mock(return_value=True),
         memory_seq_add=Mock(), memory_can_shift=lambda: True,
         memory_clear=Mock(), synchronize=Mock(),
     )
@@ -72,7 +72,12 @@ def chat_prefill(make_handler, monkeypatch):
         output._obj.value = pos.value + 2
         return 0
 
+    def tokens(chunk, count):
+        count._obj.value = len(chunk)
+        return chunk
+
     backend = SimpleNamespace(
+        mtmd_input_chunk_get_tokens_text=tokens,
         mtmd_input_chunk_get_n_tokens=lambda chunk: 2,
         mtmd_input_chunk_get_n_pos=lambda chunk: 2,
         mtmd_helper_eval_chunk_single=Mock(side_effect=evaluate),
@@ -431,6 +436,36 @@ def test_chat_prefill_success_hands_off_rebuilt_prompt(chat_prefill, mode, embed
             llm._ctx.memory_seq_rm.assert_called_once_with(0, 2, -1)
 
 
+def test_chat_media_prefill_and_generation_share_options(chat_prefill):
+    from llama_cpp import Llama
+
+    handler, llm, backend = chat_prefill
+    llm.chat_handler = handler
+    llm._require_model_operation = Mock()
+    llm._apply_eval_adapters = Mock()
+    llm.eval = Mock()
+    events = Mock()
+    events.attach_mock(llm._apply_eval_adapters, "adapters")
+    events.attach_mock(backend.mtmd_helper_eval_chunk_single, "image")
+    handler._process_mtmd_prompt.return_value = (
+        [-9, -9, 8], [(0, 2, object(), 1, -9), (2, 3, [8], 0, None)], object(), []
+    )
+    handler._is_text_chunk = lambda kind: kind == 0
+    options = dict(penalty_last_n=-1, dynatemp_range=0.25, dynatemp_exponent=1.5,
+                   min_keep=3, grammar_lazy=True, active_loras=[{"name": "a"}], control_vector={"data": [1.]})
+    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "prefix"}]
+    assert Llama.create_chat_completion(llm, messages=messages, assistant_prefill=True,
+                                        add_generation_prompt=False, **options) == "completed"
+    prompt = handler._process_mtmd_prompt.call_args.kwargs
+    assert prompt["assistant_prefix"] == "prefix" and not prompt["add_generation_prompt"]
+    assert prompt["messages"][-1]["role"] == "user" and len(messages) == 2
+    llm.reset.assert_called_once()
+    assert [c[0] for c in events.mock_calls][:2] == ["adapters", "image"]
+    llm._apply_eval_adapters.assert_called_once_with(options["active_loras"], options["control_vector"])
+    llm.eval.assert_called_once_with([8], active_loras=options["active_loras"], control_vector=options["control_vector"])
+    assert {k: llm.create_completion.call_args.kwargs[k] for k in options} == options
+
+
 @pytest.mark.parametrize("restore", [True, False])
 def test_media_checkpoint_restores_before_rewritten_assistant_suffix(chat_prefill, monkeypatch, restore):
     handler, llm, backend = chat_prefill
@@ -450,15 +485,10 @@ def test_media_checkpoint_restores_before_rewritten_assistant_suffix(chat_prefil
                              (4, 5, [8], 0, None)], object(), [],
     )
 
-    def tokens(chunk, count):
-        count._obj.value = len(chunk)
-        return chunk
-
     def evaluate(text):
         llm.input_ids[llm.n_tokens:llm.n_tokens + len(text)] = text
         llm.n_tokens += len(text)
 
-    backend.mtmd_input_chunk_get_tokens_text = tokens
     llm.eval = Mock(side_effect=evaluate)
     assert handler(llama=llm, messages=[]) == "completed"
     media_cache.find_best_checkpoint.assert_called_once_with([1, 2, -9, -9], seq_id=0)
@@ -1005,34 +1035,26 @@ def test_mtmd_chunk_serialization_writable_buffer(mtmd, native_chunks):
             mtmd.mtmd_input_chunk_free(restored)
 
 
-@pytest.mark.parametrize("n_pos", [1, 4])
-def test_mtmd_helper_post_decode_callback(mtmd, n_pos):
+def test_mtmd_helper_post_decode_callback(mtmd):
+    user = ctypes.c_int32(11)
+    record = Mock(return_value=-3)
+    on_range = mtmd.mtmd_helper_post_decode_range_callback(record)
+    on_batch = mtmd.mtmd_helper_post_decode_callback(record)
+    assert mtmd.mtmd_helper_decode_batch_chunk.argtypes[8] is type(on_range)
+    assert mtmd.mtmd_helper_decode_image_chunk.argtypes[8] is type(on_batch)
+    assert on_range(3, 2, ctypes.byref(user)) == -3
+    record.assert_called_once_with(3, 2, ctypes.addressof(user))
+
     embeddings = (ctypes.c_float * 6)(1, 2, 3, 4, 5, 6)
-    positions = (ctypes.c_int32 * (2 * n_pos))(*range(2 * n_pos))
-    batch = mtmd.mtmd_helper_embd_batch(2, embeddings, 3, positions, n_pos, 7)
-    user_data = ctypes.c_int32(11)
-    received = []
-
-    @mtmd.mtmd_helper_post_decode_callback
-    def callback(batch_ptr, user_data_ptr):
-        received.append((
-            ctypes.addressof(batch_ptr.contents),
-            batch_ptr.contents.n_tokens,
-            batch_ptr.contents.n_embd,
-            batch_ptr.contents.n_pos,
-            batch_ptr.contents.seq_id,
-            list(batch_ptr.contents.embd[:6]),
-            list(batch_ptr.contents.pos[:2 * n_pos]),
-            ctypes.cast(user_data_ptr, ctypes.POINTER(ctypes.c_int32)).contents.value,
-        ))
-        return -3
-
-    assert callback(ctypes.byref(batch), ctypes.byref(user_data)) == -3
-    assert received == [(
-        ctypes.addressof(batch), 2, 3, n_pos, 7,
-        [1, 2, 3, 4, 5, 6], list(range(2 * n_pos)), 11,
-    )]
-    assert mtmd.mtmd_helper_decode_image_chunk.argtypes[8] is mtmd.mtmd_helper_post_decode_callback
+    for axes in (1, 4):
+        positions = (ctypes.c_int32 * (2 * axes))(*range(2 * axes))
+        batch = mtmd.mtmd_helper_embd_batch(2, embeddings, 3, positions, axes, 7)
+        assert on_batch(ctypes.byref(batch), ctypes.byref(user)) == -3
+        ptr, data = record.call_args.args
+        view = ptr.contents
+        assert ctypes.addressof(view) == ctypes.addressof(batch) and data == ctypes.addressof(user)
+        assert (view.n_tokens, view.n_embd, view.n_pos, view.seq_id) == (2, 3, axes, 7)
+        assert view.embd[:6] == embeddings[:] and view.pos[:2 * axes] == positions[:]
 
 
 @pytest.mark.parametrize("handler_name", ["MTMDBaseHandler", "MTMDChatHandler"])
@@ -1634,12 +1656,13 @@ def audio_pipeline(tmp_path, monkeypatch):
     output = ctypes.create_string_buffer(struct.pack("4f", 0.0, 0.1, -0.1, 0.0))
     import io, wave
     state = SimpleNamespace(kind=1, steps=0, fail=None, prompts=[], tokens=[], stop_at=3,
-                            voices=0, multilingual=False, channels=1)
+                            voices=0, variant=None, multilingual=False, channels=1)
 
     def set_input(ctx, ptr):
         inp = ctypes.cast(ptr, ctypes.POINTER(native.mtmd_helper_gen_audio_inp)).contents
         assert inp.stream is False and inp.seq_id == 0
         state.delivery = (inp.speed, inp.loudness)
+        state.language = inp.lang
         state.speaker_ref_text = inp.speaker_ref_text
         state.guidance = (inp.cfg_scale, inp.flow_steps)
         if state.kind not in (8, VOXCPM2):
@@ -1681,7 +1704,8 @@ def audio_pipeline(tmp_path, monkeypatch):
         mtmd_gen_audio_type=native.mtmd_gen_audio_type,
         mtmd_helper_gen_audio_outtype=native.mtmd_helper_gen_audio_outtype,
         mtmd_helper_gen_audio_inp=native.mtmd_helper_gen_audio_inp,
-        mtmd_gen_audio_get_info=lambda ctx: SimpleNamespace(type=state.kind, n_voices=state.voices, n_channels=state.channels),
+        mtmd_gen_audio_get_info=lambda ctx: SimpleNamespace(
+            type=state.kind, model_variant=state.variant, n_voices=state.voices, n_channels=state.channels),
         mtmd_gen_audio_voice_name=Mock(return_value=b"default"),
         mtmd_gen_audio_read_tensor=lambda *args: int(state.multilingual),
         mtmd_helper_gen_audio_init=Mock(return_value=456),
@@ -1846,6 +1870,7 @@ def test_tts_validates_model_and_request_before_decode(audio_pipeline):
         *((TINY_VOCA, {"speed": speed}, "between 0.25 and 4") for speed in (0.24, 4.1)),
         *((kind, {}, "supported TTS") for kind in (0, 9, 10, MOSHI)),
         (2, {}, "requires speaker_reference"),
+        (2, {"voice": "alba", "language": "ja"}, "determined by its weights"),
         (2, {"voice": "alba", "speaker_reference": b"audio"}, "mutually exclusive"),
         (2, {"voice": "missing"}, "Unknown predefined voice"),
         (7, {"voice": "missing"}, "Unknown predefined voice"),
@@ -1893,8 +1918,32 @@ def test_tts_pocket_and_zonos_voice_delivery(audio_pipeline, kind, options):
         backend.mtmd_gen_audio_get_voice.assert_called_with(generator.mtmd_ctx, options.get("voice", "default").encode())
     if kind == 7:
         llama._model.model_chat_template.assert_called_once_with(b"tts")
+    else:
+        llama._model.model_chat_template.assert_not_called()
     factory.assert_not_called()
     llama._model.classifier_free_guidance.assert_not_called()
+
+
+@pytest.mark.parametrize("default_language", [None, "", "ja"])
+def test_tts_phonon_template_and_language(audio_pipeline, default_language):
+    from pathlib import Path
+
+    generator, llama, backend, state, _, _ = audio_pipeline
+    state.kind, state.variant, state.voices = 2, b"phonon", 1
+    template = llama._model.model_chat_template
+    template.return_value = None  # Legacy GGUF without a named template.
+    if default_language is not None:
+        path = Path(__file__).resolve().parents[1] / "vendor/llama.cpp/models/templates/gradium-Phonon-tts.jinja"
+        template.return_value = path.read_text("utf8").replace('default_language = ""', f'default_language = "{default_language}"')
+    text, spaced = "今日はAI123です", "今 日 は AI123 で す 。"
+    for language, raw in ((None, False), ("ja", False), ("en", False), ("ja", True)):
+        generator.create_speech(llama=llama, text=text, language=language, raw_prompt=raw)
+        japanese = default_language is not None and (language or default_language) == "ja"
+        assert state.prompts[-1][0] == (spaced if japanese and not raw else text).encode()
+        assert state.language == (language.encode() if language else None)
+    backend.mtmd_gen_audio_get_voice.assert_called_with(generator.mtmd_ctx, b"default")
+    with pytest.raises(ValueError, match="omit speaker_reference"):
+        generator.create_speech(llama=llama, text=text, speaker_reference=b"audio")
 
 
 @pytest.mark.parametrize("voice,settings,error", [
@@ -2274,45 +2323,93 @@ def vision_model(request):
             pytest.fail("LLAMA_TEST_HYBRID_MODEL and LLAMA_TEST_MMPROJ are required in Actions")
         pytest.skip("Set LLAMA_TEST_HYBRID_MODEL and LLAMA_TEST_MMPROJ for media tests")
     assert all(os.path.isfile(path) for path in paths), paths
-    handler = Qwen35ChatHandler(mmproj_path=paths[1], use_gpu=False,
-                               image_max_tokens=64, verbose=False, enable_thinking=False)
-    llm = None
-    try:
-        configs = {
-            "ngram": SpecConfig(spec_type=SpeculativeType.NGRAM_MAP_K,
-                                ngram_size_n=2, ngram_size_m=4),
-            "mtp": SpecConfig(spec_type=SpeculativeType.DRAFT_MTP, draft_n_max=3),
-            "mtp-device": SpecConfig(spec_type=SpeculativeType.DRAFT_MTP, draft_n_max=3),
-        }
-        llm = Llama(model_path=paths[0], chat_handler=handler, n_ctx=512,
-                    n_batch=32, n_ubatch=32, n_gpu_layers=0, verbose=False,
-                    ctx_checkpoints=4, speculative=configs.get(request.param))
+    spec = None
+    if request.param == "ngram":
+        spec = SpecConfig(spec_type=SpeculativeType.NGRAM_MAP_K, ngram_size_n=2, ngram_size_m=4)
+    elif request.param in ("mtp", "mtp-device"):
+        spec = SpecConfig(spec_type=SpeculativeType.DRAFT_MTP, draft_n_max=3)
+    with Qwen35ChatHandler(
+        mmproj_path=paths[1], use_gpu=False, image_max_tokens=64, verbose=False, enable_thinking=False,
+    ) as handler, closing(Llama(
+        model_path=paths[0], chat_handler=handler, n_ctx=512, n_batch=32, n_ubatch=32,
+        n_gpu_layers=0, verbose=False, ctx_checkpoints=4, speculative=spec,
+    )) as llm:
         if request.param == "mtp-device":
             llm._ctx.n_rs_seq = lambda: 0
             llm.speculative._use_native_draft_rollback = False
         yield llm, handler
-    finally:
-        if llm is not None:
-            llm.close()
-        handler.close()
 
 
-def _color_chat(llm, color, stream=False, *, prompt="Name the color. Answer in one word.", max_tokens=8):
-    import base64
+def _color_png(color):
     import io
     from PIL import Image
     buffer = io.BytesIO()
     Image.new("RGB", (256, 256), color).save(buffer, format="PNG")
-    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
-    return llm.create_chat_completion(messages=[{"role": "user", "content": [
+    return buffer.getvalue()
+
+
+def _color_chat(llm, color, stream=False, *, prompt="Name the color. Answer in one word.", max_tokens=8):
+    import base64
+    url = "data:image/png;base64," + base64.b64encode(_color_png(color)).decode()
+    result = llm.create_chat_completion(messages=[{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": url}},
         {"type": "text", "text": prompt},
     ]}], max_tokens=max_tokens, temperature=0, seed=42, stream=stream)
+    return result if stream else result["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("vision_model", ["plain"], indirect=True, scope="module")
+def test_real_media_batch_transfer_and_decode(vision_model, mtmd):
+    import llama_cpp
+    from llama_cpp import _ggml
+
+    llm, handler = vision_model
+    llm.reset()
+    with handler.tokenize(llm, None, parts=[_color_png("blue")]) as request, ExitStack() as cleanup:
+        cleanup.callback(llm.reset)
+        chunks = (mtmd.mtmd_input_chunks_get(request._chunks, i)
+                  for i in range(mtmd.mtmd_input_chunks_size(request._chunks)))
+        chunk = next(c for c in chunks if handler._is_image_chunk(mtmd.mtmd_input_chunk_get_type(c)))
+        count = mtmd.mtmd_input_chunk_get_n_tokens(chunk)
+        batch = mtmd.mtmd_batch_init(handler.mtmd_ctx)
+        assert batch
+        cleanup.callback(mtmd.mtmd_batch_free, batch)
+        dst = llama_cpp.llama_batch_ext_init(llm.ctx)
+        assert dst
+        cleanup.callback(llama_cpp.llama_batch_ext_free, dst)
+        transfer = mtmd.mtmd_batch_transfer_output
+        for _ in range(2):
+            mtmd.mtmd_batch_clear(batch)
+            assert transfer(batch, chunk, dst, 0, 0, 0, 1) < 0
+            assert mtmd.mtmd_batch_add_chunk(batch, chunk) == 0
+            assert mtmd.mtmd_batch_encode(batch) == 0
+        assert transfer(batch, chunk, dst, 0, 0, count, 1) < 0
+        assert transfer(batch, chunk, dst, 0, 0, 1, 1) == 0
+
+        # Append a row from the borrowed host view to the same destination.
+        width = llm.n_embd_inp()
+        src = _ggml.ggml_tensor(type=_ggml.GGMLType.GGML_TYPE_F32)
+        src.ne[:] = (width, count, 1, 1)
+        row_bytes = ctypes.sizeof(ctypes.c_float) * width
+        src.nb[:] = (ctypes.sizeof(ctypes.c_float), row_bytes, row_bytes * count, row_bytes * count)
+        src.data = ctypes.cast(mtmd.mtmd_batch_get_output_embd(batch, chunk), ctypes.c_void_p)
+        assert llama_cpp.llama_batch_ext_add_embd_tensor(dst, 0, src, count, 1) == -2
+        assert llama_cpp.llama_batch_ext_add_embd_tensor(dst, 0, src, 0, 1) == 1
+
+        ranges = Mock(return_value=0)
+        on_range = mtmd.mtmd_helper_post_decode_range_callback(ranges)
+        past = llama_cpp.llama_pos()
+        assert mtmd.mtmd_helper_decode_batch_chunk(
+            handler.mtmd_ctx, llm.ctx, chunk, batch, 0, 0, llm.n_batch, ctypes.byref(past), on_range, None
+        ) == 0
+        assert [call.args for call in ranges.call_args_list] == [
+            (i, min(llm.n_batch, count - i), None) for i in range(0, count, llm.n_batch)
+        ]
+        assert past.value == mtmd.mtmd_input_chunk_get_n_pos(chunk)
 
 
 def test_real_inkling2_image_chat_with_dspark(monkeypatch):
     import re
-    from contextlib import closing
     from llama_cpp import Llama
     from llama_cpp.llama_multimodal import GenericMTMDChatHandler
     from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
@@ -2344,11 +2441,10 @@ def test_real_inkling2_image_chat_with_dspark(monkeypatch):
         responses = {}
         for color in ("red", "blue", "red"):
             rows.clear()
-            result = _color_chat(
+            answer = _color_chat(
                 llm, color, prompt="What is the dominant color of the image? Describe it in one short sentence.",
                 max_tokens=128,
             )
-            answer = result["choices"][0]["message"]["content"]
             assert answer and re.search(rf"\b{color}\b", answer, re.IGNORECASE)
             assert len(rows) > 1 and 0 < max(rows) <= llm.n_batch
             stats = llm.last_speculative_stats
@@ -2358,21 +2454,22 @@ def test_real_inkling2_image_chat_with_dspark(monkeypatch):
             responses[color] = answer
 
 
-def test_real_media_changed_image_and_interrupted_retry(vision_model, monkeypatch):
+def test_real_media_image_reuse_and_retry(vision_model, monkeypatch):
     import numpy as np
 
-    llm, _ = vision_model
+    llm, handler = vision_model
     references = {}
     ledgers = {}
     engine = llm.speculative
     is_mtp = getattr(engine, "process_media", None) is not None
     media_rows = []
     if is_mtp:
-        original = engine.process_media
+        process_media = engine.process_media
+
         def consume(batch):
             media_rows.append(batch.n_tokens)
             target_h = engine._copy_rows(llm._ctx.get_embeddings_nextn(), batch.n_tokens, engine.n_embd)
-            result = original(batch)
+            result = process_media(batch)
             np.testing.assert_array_equal(engine.pending_h, target_h[-1])
             assert engine.draft_context.memory_seq_pos_max(0) == llm._ctx.memory_seq_pos_max(0)
             return result
@@ -2382,7 +2479,7 @@ def test_real_media_changed_image_and_interrupted_retry(vision_model, monkeypatc
         # and MTP verification batches need not produce identical greedy text.
         llm.reset()
         media_rows.clear()
-        references[color] = _color_chat(llm, color)["choices"][0]["message"]["content"]
+        references[color] = _color_chat(llm, color)
         assert references[color]
         if is_mtp:
             assert len(media_rows) > 1 and max(media_rows) <= llm.n_batch
@@ -2394,30 +2491,22 @@ def test_real_media_changed_image_and_interrupted_retry(vision_model, monkeypatc
         assert ledgers[color]
     assert ledgers["red"] != ledgers["blue"]
     for color in ("red", "red", "blue"):
-        assert _color_chat(llm, color)["choices"][0]["message"]["content"] == references[color]
-    stream = _color_chat(llm, "red", stream=True)
-    try:
+        assert _color_chat(llm, color) == references[color]
+    with closing(_color_chat(llm, "red", stream=True)) as stream:
         next(stream)
         next(stream)
-    finally:
-        stream.close()
-    assert _color_chat(llm, "blue")["choices"][0]["message"]["content"] == references["blue"]
-    llm.reset()
+    assert _color_chat(llm, "blue") == references["blue"]
 
-
-def test_real_media_partial_decode_failure_then_retry(vision_model, monkeypatch):
-    llm, handler = vision_model
-    llm.reset()
-    reference = _color_chat(llm, "blue")["choices"][0]["message"]["content"]
-    helper = ("mtmd_helper_decode_image_chunk" if
-              getattr(llm.speculative, "process_media", None) is not None else
-              "mtmd_helper_eval_chunk_single")
-    original = getattr(handler._mtmd_cpp, helper)
+    # Fail after committing the red image, then retry against the same cold blue reference.
+    helper = "mtmd_helper_decode_image_chunk" if is_mtp else "mtmd_helper_eval_chunk_single"
+    decode = getattr(handler._mtmd_cpp, helper)
     committed = []
+
     def fail_after_commit(*args):
-        assert original(*args) == 0
+        assert decode(*args) == 0
         committed.append(llm._ctx.memory_seq_pos_max(0))
         return 1
+
     with monkeypatch.context() as patch:
         patch.setattr(handler._mtmd_cpp, helper, fail_after_commit)
         with pytest.raises(ValueError, match="Media evaluation failed"):
@@ -2426,8 +2515,8 @@ def test_real_media_partial_decode_failure_then_retry(vision_model, monkeypatch)
     assert llm.n_tokens == 0 and llm._ctx.memory_seq_pos_max(0) == -1
     assert llm._prefilled_prompt is None and llm._restored_logits is None
     assert not llm._hybrid_cache_mgr.checkpoints
-    if getattr(llm.speculative, "process_media", None) is not None:
-        assert llm.speculative.draft_context.memory_seq_pos_max(0) == -1
-        assert not llm.speculative.pending_h.any()
-    assert _color_chat(llm, "blue")["choices"][0]["message"]["content"] == reference
+    if is_mtp:
+        assert engine.draft_context.memory_seq_pos_max(0) == -1
+        assert not engine.pending_h.any()
+    assert _color_chat(llm, "blue") == references["blue"]
     llm.reset()

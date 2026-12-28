@@ -51,6 +51,8 @@ from llama_cpp.llama_chat_format import (
     _convert_completion_to_chat,
     _convert_completion_to_chat_function,
     _grammar_for_response_format,
+    _chat_completion_options,
+    _split_assistant_prefill,
     ImmutableSandboxedEnvironment,
     Jinja2ChatFormatter,
 )
@@ -1205,14 +1207,14 @@ class MTMDAudioGenerator(MTMDBaseHandler):
         size = self._mtmd_cpp.mtmd_gen_audio_g2p(self.mtmd_ctx, word.encode("utf-8"), buf, len(buf))
         return buf.value.decode("utf-8") if size > 0 else None
 
-    def _render_tts_prompt(self, llama, text, language, voice, *, allow_phonemes=False):
+    def _render_tts_prompt(self, llama, text, language, voice, *, template_optional=False):
         """Render the model's named TTS template, including native-compatible normalization."""
         from ._utils import make_tts_dict, tts_norm_scan, tts_norm_sub
 
         if not hasattr(self, "_tts_template"):
             source = llama._model.model_chat_template(b"tts")
             if not source:
-                if allow_phonemes:
+                if template_optional:
                     return text
                 raise ValueError("This audio model requires a named 'tts' template in the backbone GGUF")
             # Model dictionaries contain string keys and JSON values; match native skip rules.
@@ -1395,6 +1397,8 @@ class MTMDAudioGenerator(MTMDBaseHandler):
         Pocket TTS requires speaker_reference or a predefined voice and selects
         language from its weights. It uses temperature as the flow noise scale
         (0 disables noise) and ignores token sampling options except seed.
+        Phonon uses predefined voices. Pass language="ja" for Japanese spacing
+        on multilingual weights. Older GGUFs without a TTS template pass text through.
         temperature=None uses 0.8 for backbone sampling and the native model
         default for Pocket and VoxCPM2; an explicit value overrides the relevant stage.
         Soprano uses token sampling and a fixed English voice; omit language
@@ -1489,6 +1493,7 @@ class MTMDAudioGenerator(MTMDBaseHandler):
             types = mtmd.mtmd_gen_audio_type
             is_qwen = info.type == types.MTMD_GEN_AUDIO_TYPE_QWEN3TTS
             is_pocket = info.type == types.MTMD_GEN_AUDIO_TYPE_POCKETTTS
+            is_phonon = is_pocket and info.model_variant == b"phonon"
             is_soprano = info.type == types.MTMD_GEN_AUDIO_TYPE_SOPRANO
             is_chatterbox = info.type == types.MTMD_GEN_AUDIO_TYPE_CHATTERBOX
             is_drama = info.type == types.MTMD_GEN_AUDIO_TYPE_DRAMA3
@@ -1575,7 +1580,9 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                     # Capacity is already physical: seq_id=0 pairs with n_seq_max // 2.
                     if llama._ctx.n_seq_max() < 2 or not llama.context_params.kv_unified:
                         raise ValueError("Chatterbox multilingual requires Llama(n_seq_max=2, kv_unified=True)")
-            if is_pocket and language is not None:
+            if is_phonon and speaker_reference is not None:
+                raise ValueError("Phonon uses predefined voices; omit speaker_reference")
+            if is_pocket and not is_phonon and language is not None:
                 raise ValueError("Pocket TTS language is determined by its weights")
             if is_soprano:
                 if speaker_reference is not None:
@@ -1643,8 +1650,9 @@ class MTMDAudioGenerator(MTMDBaseHandler):
                 cleanup.callback(llama.reset)
                 cleanup.callback(mtmd.mtmd_helper_gen_audio_reset, self._audio_ctx)
                 llama.reset()
-                if not raw_prompt and (is_zonos or is_yue2 or is_phoneme_model):
-                    text = self._render_tts_prompt(llama, text, language, voice, allow_phonemes=is_phoneme_model)
+                template_optional = is_phonon or is_phoneme_model
+                if not raw_prompt and (is_zonos or is_yue2 or template_optional):
+                    text = self._render_tts_prompt(llama, text, language, voice, template_optional=template_optional)
                 prompt = text.encode("utf-8")
                 inp = mtmd.mtmd_helper_gen_audio_inp(
                     stream=False, seq_id=0, prompt=prompt, prompt_len=len(prompt), speaker_ref=speaker,
@@ -2323,6 +2331,7 @@ class MTMDChatHandler(MTMDBaseHandler):
         tools: Optional[List[llama_types.ChatCompletionTool]] = None,
         tool_choice: Optional[llama_types.ChatCompletionToolChoiceOption] = None,
         add_generation_prompt: bool = True,
+        assistant_prefix: str = "",
     ) -> Tuple[List[int], List[tuple], Any, List[Any]]:
         """
         Render prepared messages and tokenize their ordered media into native chunks.
@@ -2345,6 +2354,7 @@ class MTMDChatHandler(MTMDBaseHandler):
             tool_choice=tool_choice,
             add_generation_prompt=add_generation_prompt,
         )
+        text += assistant_prefix
 
         if self.verbose:
             print(
@@ -2528,6 +2538,7 @@ class MTMDChatHandler(MTMDBaseHandler):
         logprobs: Optional[bool] = None,
         top_logprobs: Optional[int] = None,
         add_generation_prompt: bool = True,
+        assistant_prefill: bool = False,
         reasoning_budget: int = -1,
         reasoning_start: str = "<think>",
         reasoning_end: str = "</think>",
@@ -2545,6 +2556,10 @@ class MTMDChatHandler(MTMDBaseHandler):
         assert self.mtmd_ctx is not None
 
         # 2. Apply the default system prompt and collect media in message order.
+        messages, assistant_prefix = _split_assistant_prefill(messages, assistant_prefill, self.verbose)
+        completion_options = _chat_completion_options(kwargs)
+        active_loras = completion_options.get("active_loras")
+        control_vector = completion_options.get("control_vector")
         system_prompt = next((msg["content"] for msg in messages if msg.get("role") == "system"), "")
         if system_prompt == "" and self.DEFAULT_SYSTEM_MESSAGE is not None:
             messages = [{"role": "system", "content": self.DEFAULT_SYSTEM_MESSAGE}] + messages
@@ -2561,6 +2576,7 @@ class MTMDChatHandler(MTMDBaseHandler):
             tools=tools,
             tool_choice=tool_choice,
             add_generation_prompt=add_generation_prompt,
+            assistant_prefix=assistant_prefix,
         )
 
         prefill_started = False
@@ -2577,13 +2593,16 @@ class MTMDChatHandler(MTMDBaseHandler):
                     "use MTP, a DFlash-family engine, or NGRAM_MAP_K/K4V"
                 )
             prefill_started = True
-            media_cache = self._get_media_checkpoint_cache(llama) if media_callback is None else None
-            if media_callback is not None:
-                # Public prompt checkpoints contain only target state. Rebuild
-                # the paired draft context and its captured rows with the prompt.
+            # Media can precede the first text eval. Configure its target weights
+            # before decoding and never reuse a prefix across adapter changes.
+            configure_adapters = bool(active_loras) or control_vector is not None or llama._ctx.has_active_adapters()
+            if media_callback is not None or configure_adapters:
                 llama.reset()
-                if len(full_prompt_ids) > llama.n_ctx_seq():
-                    raise ValueError("MTMD speculative prompt exceeds n_ctx_seq; increase n_ctx")
+            if media_callback is not None and len(full_prompt_ids) > llama.n_ctx_seq():
+                raise ValueError("MTMD speculative prompt exceeds n_ctx_seq; increase n_ctx")
+            if configure_adapters:
+                llama._apply_eval_adapters(active_loras, control_vector)
+            media_cache = self._get_media_checkpoint_cache(llama) if media_callback is None else None
             llama._last_eval_output_start = 0
             llama._last_eval_output_count = 0
             llama._prefilled_prompt = None
@@ -2673,7 +2692,10 @@ class MTMDChatHandler(MTMDBaseHandler):
                                 )
 
                             # Llama.eval handles text batching and context shifts.
-                            llama.eval(tokens_to_eval)
+                            if configure_adapters:
+                                llama.eval(tokens_to_eval, active_loras=active_loras, control_vector=control_vector)
+                            else:
+                                llama.eval(tokens_to_eval)
                             prompt_evaluated = True
                             n_past = llama.n_tokens
 
@@ -2878,17 +2900,14 @@ class MTMDChatHandler(MTMDBaseHandler):
             schema = tool["function"]["parameters"]
             try:
                 # create grammar from json schema
-                grammar = llama_grammar.LlamaGrammar.from_json_schema(
-                    json.dumps(schema), verbose=llama.verbose
-                )
+                grammar = llama_grammar.LlamaGrammar.from_json_schema(json.dumps(schema))
             except Exception as e:
                 if llama.verbose:
                     print(str(e), file=sys.stderr)
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.JSON_GBNF, verbose=llama.verbose
-                )
+                grammar = llama_grammar.LlamaGrammar.from_string(llama_grammar.JSON_GBNF)
 
         completion_or_chunks = llama.create_completion(
+            **completion_options,
             prompt=prompt,
             temperature=temperature,
             top_p=top_p,

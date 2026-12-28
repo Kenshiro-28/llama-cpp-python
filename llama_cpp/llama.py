@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import contextlib
 import ctypes
 import fnmatch
@@ -50,7 +51,6 @@ import llama_cpp.llama_chat_format as llama_chat_format
 import llama_cpp.llama_multimodal as llama_multimodal
 
 from llama_cpp.llama_speculative import (
-    LlamaDraftModel,
     LlamaSpecEngine,
     SpecConfig,
     SpeculativeType,
@@ -93,6 +93,175 @@ def _format_speculative_duration(seconds: float) -> str:
     return f"{seconds * 1000.0:.3f} ms"
 
 
+def _can_stream_pieces(llm: Llama) -> bool:
+    """Use native pieces only when decoding cannot rewrite earlier text."""
+    tokenizer = getattr(llm, "tokenizer_", None)
+    if (
+        type(tokenizer) is not LlamaTokenizer
+        or tokenizer._model is not llm._model
+        or getattr(tokenizer.detokenize, "__func__", None) is not LlamaTokenizer.detokenize
+        or getattr(llm.detokenize, "__func__", None) is not Llama.detokenize
+    ):
+        return False
+
+    # GGUF metadata does not reflect runtime tokenizer overrides.
+    if any(k.startswith("tokenizer.") for k in (getattr(llm, "kv_overrides", None) or {})):
+        return False
+    clean = llm.metadata.get("tokenizer.ggml.clean_spaces")
+    if clean is not None:
+        return clean == "false"
+    # Only opt into known llama-vocab.cpp defaults when the flag is absent.
+    model = llm.metadata.get("tokenizer.ggml.model")
+    return model in ("llama", "gemma4") or (
+        model == "gpt2" and llm.metadata.get("tokenizer.ggml.pre") in (
+            "qwen2", "qwen35", "qwen4", "inkling2",
+        )
+    )
+
+
+def _empty_logprobs() -> CompletionLogprobs:
+    """Allocate independent arrays for a completion or stream chunk."""
+    return {"tokens": [], "text_offset": [], "token_logprobs": [], "top_logprobs": []}
+
+
+class _CompletionStream:
+    """Buffer uncommitted bytes and their token scores for one completion."""
+
+    def __init__(
+        self, llm: Llama, prompt: List[int], offset: int,
+        stops: List[bytes], logprobs: Optional[int],
+    ):
+        """Start byte and score cursors at the end of the prompt."""
+        self.llm = llm
+        self.prompt = prompt
+        self.offset = offset
+        self.score_index = max(0, len(prompt) - 1)
+        self.stops = stops
+        self.logprobs = logprobs
+        self.incremental = _can_stream_pieces(llm)
+        self.pending = b""
+        self.sent = 0
+        # Absolute byte end, selected logprob and alternatives for each pending token.
+        self.rows: Deque[tuple[int, float, Dict[str, float]]] = deque()
+
+    def append(self, tokens: List[int]) -> bool:
+        """Decode one more token and truncate at the first complete stop."""
+        # Let the native decoder handle leading spaces and skipped BOS tokens
+        # until the first visible piece. Custom tokenizers need the full prefix.
+        if self.incremental and (self.sent or self.pending):
+            data = self.pending + self.llm._model.token_to_piece(tokens[-1])
+        else:
+            data = self.llm.detokenize(tokens, prev_tokens=self.prompt)[self.sent:]
+
+        if self.logprobs is not None:
+            self._record_scores(tokens, data)
+        self.pending = data
+        if not self.stops:
+            return False
+        end = _stop_offset(data, self.stops)
+        if end is None:
+            return False
+        self.pending = data[:end]
+        return True
+
+    def _record_scores(self, tokens: List[int], data: bytes) -> None:
+        """Capture scores before a later decode or abort can invalidate the row."""
+        llm = self.llm
+        if self.score_index < 0:
+            self.rows.append((len(data), 0.0, {}))
+            self.score_index += 1
+            return
+        scores = llm.logits_to_logprobs(llm._scores[self.score_index, :])
+        self.score_index += 1
+        token = tokens[-1]
+        top = {}
+        for i in np.argsort(-scores, kind="stable")[:self.logprobs]:
+            if i == token:
+                continue
+            if self.incremental and (self.sent or self.pending):
+                piece = llm._model.token_to_piece(int(i))
+            else:
+                prefix = tokens[:-1] + [int(i)]
+                offset = self.sent + len(self.pending)
+                piece = llm.detokenize(prefix, prev_tokens=self.prompt)[offset:]
+            top[piece.decode("utf-8", errors="ignore")] = float(scores[i])
+
+        # A tokenizer may fold a trailing space into punctuation or replace
+        # a partial UTF-8 character. Only uncommitted boundaries can move.
+        if self.rows and not data.startswith(self.pending):
+            common = 0
+            for before, after in zip(self.pending, data):
+                if before != after:
+                    break
+                common += 1
+            self.rows = deque(
+                (min(end, self.sent + common), prob, choices)
+                for end, prob, choices in self.rows
+            )
+        self.rows.append((self.sent + len(data), float(scores[token]), top))
+
+    def pop(self, final: bool = False) -> Optional[tuple[str, Optional[CompletionLogprobs]]]:
+        """Release complete UTF-8 text, withholding possible stop or cleanup suffixes."""
+        data = self.pending
+        if not data:
+            return None
+        if not final:
+            if not self.incremental:
+                # llama.cpp clean_spaces and custom decoders can revise this tail.
+                for tail in (b" ", b" '", b" 'r", b" 'v", b"\xef\xbf\xbd"):
+                    if data.endswith(tail):
+                        data = data[:-len(tail)]
+                        break
+            keep = 0
+            for stop in self.stops:
+                for size in range(min(len(stop) - 1, len(data)), keep, -1):
+                    if data.endswith(stop[:size]):
+                        keep = size
+                        break
+            if keep:
+                data = data[:-keep]
+
+        text, consumed = codecs.utf_8_decode(data, "ignore", final)
+        if not consumed:
+            return None
+        info: Optional[CompletionLogprobs] = None
+        if self.logprobs is not None:
+            # Never split one token's logprob between two streamed chunks.
+            if not final and consumed < len(self.pending):
+                for boundary, _, _ in reversed(self.rows):
+                    size = boundary - self.sent
+                    if 0 < size <= consumed:
+                        text, complete = codecs.utf_8_decode(data[:size], "ignore", False)
+                        if complete == size:
+                            consumed = size
+                            break
+                else:
+                    return None
+            info = _empty_logprobs()
+            decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+            start = 0
+            while self.rows and start < consumed:
+                boundary, prob, choices = self.rows.popleft()
+                stop_at = min(boundary - self.sent, consumed)
+                piece = decoder.decode(data[start:stop_at])
+                choices[piece] = prob
+                info["tokens"].append(piece)
+                info["text_offset"].append(self.offset)
+                info["token_logprobs"].append(prob)
+                info["top_logprobs"].append(choices)
+                self.offset += len(piece)
+                start = stop_at
+
+        self.sent += consumed
+        self.pending = self.pending[consumed:]
+        return (text, info) if text or info is not None else None
+
+
+def _stop_offset(data: bytes, stops: List[bytes]) -> Optional[int]:
+    """Find the earliest stop, including matches within a single token."""
+    return min((pos for s in stops if (pos := data.find(s)) >= 0), default=None)
+
+
 class AbortCriteria:
     """
     Listen for external interruption signals to trigger a stop condition.
@@ -121,6 +290,7 @@ class Llama:
 
     __backend_initialized = False
     __backend_lock = threading.Lock()
+    _LEGACY_LOAD_FLAGS = ("use_mmap", "use_mlock", "use_direct_io")
 
     LLM_FFN_EXPS_REGEX = rb"\.ffn_(up|down|gate|gate_up)_(ch|)exps"
 
@@ -142,9 +312,6 @@ class Llama:
         rpc_servers: Optional[Union[str, Sequence[str]]] = None,
         rpc_local_devices: Optional[Sequence[str]] = None,
         kv_overrides: Optional[Dict[str, Union[bool, int, float, str]]] = None,
-        use_mmap: bool = False,
-        use_direct_io: bool = False,
-        use_mlock: bool = False,
         vocab_only: bool = False,
         check_tensors: bool = False,
         use_extra_bufts: bool = True,
@@ -163,6 +330,7 @@ class Llama:
         n_outputs_max_per_seq: int = 1,
         moe_cache_size: int = 0,
         moe_cache_cpu_share: float = 0.0,
+        kv_offload_dir: Optional[Union[str, os.PathLike[str]]] = None,
         n_threads: Optional[int] = None,
         n_threads_batch: Optional[int] = None,
         ctx_type: int = llama_cpp_lib.llama_context_type.LLAMA_CONTEXT_TYPE_DEFAULT,
@@ -190,15 +358,12 @@ class Llama:
         ctx_checkpoints: int = 16,
         checkpoint_interval: int = 4096,
         checkpoint_on_device: bool = False,
-        # Sampling Params
-        last_n_tokens_size: int = 64,
         # Backend Params
         numa: Union[bool, int] = False,
         # Chat Format Params
         chat_format: Optional[str] = None,
         chat_handler: Optional[llama_chat_format.LlamaChatCompletionHandler] = None,
         # Speculative Decoding
-        draft_model: Optional[LlamaDraftModel] = None,
         speculative: Optional[Union[SpecConfig, LlamaSpecEngine]] = None,
         # Tokenizer Override
         tokenizer: Optional[BaseLlamaTokenizer] = None,
@@ -300,24 +465,22 @@ class Llama:
             logits_all: Return logits for all tokens, not just the last token. Must be True for completion to return logprobs.
             embeddings: Embedding mode only. if true, extract embeddings (together with logits)
             offload_kqv: Offload K, Q, V to GPU.
-            no_perf: Disable performance timing collection.
+            no_perf: Set True to disable native prefill, decode, and sampler timing.
+                Defaults to False, matching llama.cpp's common layer. Token counts and
+                Python speculative decoding statistics remain available. Use verbose
+                to control logging independently.
             op_offload: whether to offload host tensor operations to device
             swa_full: whether to use full-size SWA cache
             kv_unified: use single unified KV buffer for the KV cache of all sequences
             ctx_checkpoints: max number of context checkpoints to create per slot (default: 16)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)
             checkpoint_interval: Hybrid model checkpoint token intervals, and archiving of text with interval sizes along the way.
             checkpoint_on_device: Store hybrid/recurrent checkpoint tensor payloads in llama_context-owned device buffers via LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
-            last_n_tokens_size: Legacy constructor setting retained for compatibility. Use penalty_last_n to configure repetition history.
             numa: numa policy
             chat_format: String specifying the chat format to use when calling create_chat_completion.
             chat_handler: Optional chat handler to use when calling create_chat_completion.
-            draft_model: Optional draft model to use for speculative decoding.
-                Deprecated; use ``speculative=SpecConfig(...)`` for the
-                llama.cpp-compatible stateful speculative-decoding lifecycle.
-            speculative: Speculative decoding configuration or an initialized
-                speculative engine. Its fields mirror llama.cpp's ``--spec-*``
-                arguments, including draft length, probability threshold,
-                draft model, cache types and backend sampling.
+            speculative: A ``SpecConfig`` for a built-in decoding strategy or an
+                initialized ``LlamaSpecEngine`` for custom proposals. Defaults to
+                ordinary generation.
             tokenizer: Optional tokenizer to override the default tokenizer from llama.cpp.
             moe_cache_size: Device cache size in bytes for MoE experts kept in host memory,
                 split among devices like layers. Requires a GPU and MoE model;
@@ -325,6 +488,9 @@ class Llama:
             moe_cache_cpu_share: Share of MoE cache misses computed on CPU instead
                 of uploaded to GPU, from 0 to 1. Used with moe_cache_size; 0 uploads
                 all misses. Experimental.
+            kv_offload_dir: Directory for a temporary memory-mapped K/V file on
+                supported sparse attention models (Linux and macOS only).
+                None or an empty string disables offloading. Experimental.
             type_k: KV cache data type for K (default: f16)
             type_v: KV cache data type for V (default: f16)
             spm_infill: Use Suffix/Prefix/Middle pattern for infill (instead of Prefix/Suffix/Middle) as some models prefer this.
@@ -359,10 +525,33 @@ class Llama:
         self.verbose = verbose
         self.verbosity = verbosity
         self._stack = contextlib.ExitStack()
+        if "draft_model" in kwargs:
+            raise TypeError(
+                "Llama(draft_model=...) was removed in 0.4.12. "
+                "Use speculative= with a SpecConfig or LlamaSpecEngine."
+            )
+        for name in self._LEGACY_LOAD_FLAGS:
+            if name in kwargs:
+                raise TypeError(f"Llama({name}=...) was removed in 0.4.12. Use load_mode instead.")
+        if "last_n_tokens_size" in kwargs:
+            raise TypeError(
+                "Llama(last_n_tokens_size=...) was removed in 0.4.12. "
+                "Pass penalty_last_n to the sampling or completion call."
+            )
+        if "mul_mat_q" in kwargs:
+            raise TypeError(
+                "Llama(mul_mat_q=...) is unsupported. The backend selects matrix multiplication kernels."
+            )
         if moe_cache_size < 0:
             raise ValueError("moe_cache_size must be nonnegative")
         if not 0.0 <= moe_cache_cpu_share <= 1.0:
             raise ValueError("moe_cache_cpu_share must be between 0 and 1")
+        kv_dir = os.fsencode(kv_offload_dir) if kv_offload_dir is not None else None
+        if kv_dir:
+            if b"\x00" in kv_dir:
+                raise ValueError("kv_offload_dir must not contain a NUL byte")
+            if sys.platform not in ("linux", "darwin"):
+                raise ValueError("kv_offload_dir is only supported on Linux and macOS")
         self.rpc_servers = normalize_rpc_servers(rpc_servers)
         if isinstance(rpc_local_devices, (str, bytes)):
             raise TypeError("rpc_local_devices must be a sequence of device names")
@@ -438,9 +627,6 @@ class Llama:
             raise ValueError("model_shards must be a sequence of paths")
         self.model_shards = tuple(os.fspath(path) for path in (model_shards or ()))
 
-        if draft_model is not None and speculative is not None:
-            raise ValueError("draft_model and speculative cannot be used together")
-
         if isinstance(speculative, SpecConfig):
             speculative.validate()
             if (
@@ -448,14 +634,6 @@ class Llama:
                 and speculative.draft_model_path is None
             ):
                 load_mtp = True
-
-        if (use_mmap or use_direct_io or use_mlock) and verbose:
-            print(
-                "Llama.__init__: WARNING: "
-                "Legacy load options (`use_mmap`, `use_direct_io`, `use_mlock`) "
-                "are deprecated. Use `load_mode` instead.",
-                file=sys.stderr,
-            )
 
         # Model Params
         self.model_params = llama_cpp_lib.llama_model_default_params()
@@ -605,6 +783,7 @@ class Llama:
         self.context_params = llama_cpp_lib.llama_context_default_params()
         self.context_params.moe_cache_size = moe_cache_size
         self.context_params.moe_cache_cpu_share = moe_cache_cpu_share
+        self.context_params.kv_offload_dir = kv_dir or None
         self.context_params.n_ctx = n_ctx
         self.context_params.n_batch = self.n_batch
         self.context_params.n_ubatch = min(self.n_batch, n_ubatch)
@@ -612,19 +791,6 @@ class Llama:
         self.context_params.n_seq_max = max(1, self.n_seq_max)
         if self.context_params.n_seq_max > llama_cpp_lib.LLAMA_MAX_SEQ:
             raise RuntimeError(f"n_seq_max must be <= {llama_cpp_lib.LLAMA_MAX_SEQ}")
-
-        if (
-            isinstance(speculative, SpecConfig)
-            and speculative.enabled()
-            and self.n_batch > 0
-        ):
-            required_total, required_per_seq = speculative_output_limits(
-                self.n_batch,
-                max(1, self.n_seq_max),
-                speculative.max_draft_tokens(),
-            )
-            self.n_outputs_max = required_total
-            self.n_outputs_max_per_seq = required_per_seq
 
         self.context_params.n_rs_seq = max(self.n_rs_seq, 0)
         self.context_params.n_outputs_max = max(self.n_outputs_max, 0)
@@ -730,11 +896,13 @@ class Llama:
         # Stateful speculative decoding requests every native verification
         # output only while checking a draft. It does not require copying every
         # vocabulary row into the long-lived Python ``scores`` matrix.
-        self._logits_all = logits_all if draft_model is None else True
+        self._logits_all = logits_all
 
         self.context_params.embeddings = embeddings
         self.context_params.offload_kqv = offload_kqv
 
+        # The C API defaults to no_perf=True. The high-level API follows
+        # common_params and uses the same setting for context and sampler chains.
         if no_perf is not None:
             self.context_params.no_perf = no_perf
 
@@ -752,9 +920,6 @@ class Llama:
             self.context_params.type_k = type_k
         if type_v is not None:
             self.context_params.type_v = type_v
-        # Sampling Params
-        self.context_params.no_perf = no_perf
-        self.last_n_tokens_size = last_n_tokens_size
 
         self.cache: Optional[BaseLlamaCache] = None
 
@@ -813,22 +978,23 @@ class Llama:
             speculative_enabled = (
                 speculative.enabled() if isinstance(speculative, SpecConfig) else speculative is not None
             )
-            if draft_model is not None or speculative_enabled:
+            if speculative_enabled:
                 self._require_model_operation("speculative")
             if self._logits_all:
                 self._require_model_operation("logits")
             self._decision_model.configure_context(self)
 
-        # n_ctx=0 resolves n_batch only after model metadata is available, so
-        # derive the speculative output limits again at this point.
+        # Resolve output capacity after n_ctx=0 has determined the actual batch size.
         if isinstance(speculative, SpecConfig) and speculative.enabled():
-            required_total, required_per_seq = speculative_output_limits(
-                self.n_batch,
-                max(1, self.n_seq_max),
-                speculative.max_draft_tokens(),
-            )
-            self.n_outputs_max = required_total
-            self.n_outputs_max_per_seq = required_per_seq
+            if self._logits_all or embeddings:
+                # Prefill can request every row, even for a short proposal.
+                self.n_outputs_max = self.n_outputs_max_per_seq = self.n_batch
+            else:
+                self.n_outputs_max, self.n_outputs_max_per_seq = speculative_output_limits(
+                    self.n_batch,
+                    max(1, self.n_seq_max),
+                    speculative.max_draft_tokens(),
+                )
             if speculative.spec_type.is_draft():
                 auto_snapshots = min(
                     speculative.draft_n_max,
@@ -836,8 +1002,8 @@ class Llama:
                 )
                 self.n_rs_seq = max(self.n_rs_seq, auto_snapshots)
             self.context_params.n_rs_seq = self.n_rs_seq
-            self.context_params.n_outputs_max = required_total
-            self.context_params.n_outputs_max_per_seq = required_per_seq
+            self.context_params.n_outputs_max = self.n_outputs_max
+            self.context_params.n_outputs_max_per_seq = self.n_outputs_max_per_seq
 
         self._ctx = self._stack.enter_context(
             contextlib.closing(
@@ -904,7 +1070,6 @@ class Llama:
             str, llama_chat_format.LlamaChatCompletionHandler
         ] = {}
 
-        self.draft_model = draft_model
         if isinstance(speculative, SpecConfig):
             if not speculative.enabled():
                 self.speculative = None
@@ -1670,6 +1835,37 @@ class Llama:
         )
         return "truncate"
 
+    def _apply_eval_adapters(
+        self,
+        active_loras: Optional[List[Dict[str, Union[str, float]]]],
+        control_vector: Optional[Dict[str, Any]],
+    ) -> None:
+        """Configure the target before text or native media evaluation."""
+        if active_loras is not None:
+            adapters_to_apply = []
+            for lora in active_loras:
+                name = lora.get("name")
+                scale = float(lora.get("scale", 1.0))
+                adapter_obj = getattr(self._model, "_lora_registry", {}).get(name)
+                if adapter_obj:
+                    adapters_to_apply.append((adapter_obj, scale))
+                elif self.verbose:
+                    print(f"Llama.eval: Warning! LoRA '{name}' not found in registry. Skipping.", file=sys.stderr)
+
+            self._ctx.apply_loras(adapters_to_apply)
+        else:
+            self._ctx.clear_loras()
+
+        if control_vector is not None:
+            data = control_vector.get("data", [])
+            il_start = control_vector.get("layer_start", 1)
+            il_end = control_vector.get("layer_end", self.n_layer())
+            n_embd = self.n_embd()
+
+            self._ctx.apply_cvec(data, n_embd, il_start, il_end)
+        else:
+            self._ctx.clear_cvec()
+
     def eval(
             self,
             tokens: Sequence[int],
@@ -1807,37 +2003,7 @@ class Llama:
 
             self._batch.add_tokens(chunk, positions=pos_array, outputs=logits_array)
 
-            # JIT Dynamic LoRAs Weights Mounting
-
-            # Dynamic LoRA Routing
-            if active_loras is not None:
-                adapters_to_apply = []
-                for lora in active_loras:
-                    name = lora.get("name")
-                    scale = float(lora.get("scale", 1.0))
-                    adapter_obj = getattr(self._model, "_lora_registry", {}).get(name)
-                    if adapter_obj:
-                        adapters_to_apply.append((adapter_obj, scale))
-                    elif self.verbose:
-                        print(f"Llama.eval: Warning! LoRA '{name}' not found in registry. Skipping.", file=sys.stderr)
-
-                self._ctx.apply_loras(adapters_to_apply)
-            else:
-                # Crucial Fallback: Wipe the graph clean if no LoRAs are requested.
-                # This guarantees zero weight contamination between different users/slots in a multiplexed environment.
-                self._ctx.clear_loras()
-
-            # Dynamic Control Vector (CVec) Injection
-            if control_vector is not None:
-                data = control_vector.get("data", [])
-                il_start = control_vector.get("layer_start", 1)
-                il_end = control_vector.get("layer_end", self.n_layer())
-                n_embd = self.n_embd()
-
-                self._ctx.apply_cvec(data, n_embd, il_start, il_end)
-            else:
-                # Ensure the control vector is cleared for a clean state
-                self._ctx.clear_cvec()
+            self._apply_eval_adapters(active_loras, control_vector)
 
             # Ordinary prefill may retry with a smaller batch. A speculative
             # [id_last, draft...] verification batch must remain atomic.
@@ -1973,6 +2139,7 @@ class Llama:
         if s_ctx is None:
             is_temp_ctx = True
             params = LlamaSamplingParams(
+                no_perf=self.context_params.no_perf,
                 # Core
                 top_k=top_k,
                 top_p=top_p,
@@ -2243,7 +2410,10 @@ class Llama:
         # public prompt cache, rebuild both contexts together for a new reset
         # generation instead of reusing only the target KV cache.
         # Check for kv cache prefix match
-        if reset and self.speculative is None and self.n_tokens > 0:
+        # Token-only prefixes cannot identify the weights used for evaluation.
+        if (reset and self.speculative is None and self.n_tokens > 0
+                and not active_loras and control_vector is None
+                and not self._ctx.has_active_adapters()):
             # 1. First, check for a 100% exact match of the entire sequence
             full_match_prefix = self.longest_token_prefix(self._input_ids, tokens, self.verbose)
 
@@ -2334,6 +2504,7 @@ class Llama:
 
         # Reset mirostat sampling
         params = LlamaSamplingParams(
+            no_perf=self.context_params.no_perf,
             # Core Sampling
             top_k=top_k,
             top_p=top_p,
@@ -2701,8 +2872,9 @@ class Llama:
                         self.scores[0] = np.ctypeslib.as_array(
                             self._ctx.get_logits_ith(output_idx), shape=(self._n_vocab,),
                         )
-                    token = self._sample_output(self._sampling_ctx, sample_idx)
-                    self._sampling_ctx.accept(token, False if grammar is None else True)
+                    token = self._sampling_ctx.sample_and_accept(
+                        self._ctx, idx=output_idx, logits=self._restored_logits,
+                    )
 
                     sample_idx += 1
 
@@ -2751,8 +2923,7 @@ class Llama:
                     if tokens_or_none is not None:
                         tokens.extend(tokens_or_none)
 
-                    # Rollback Check: A previously evaluated token (e.g. from speculative decoding)
-                    # mismatched the newly sampled token. We must rollback the KV cache.
+                    # A mismatch can also come from tokens sent into the generator.
                     if sample_idx < self.n_tokens and token != self._input_ids[sample_idx]:
                         if self.speculative is not None:
                             speculative_rollbacks += 1
@@ -2820,7 +2991,7 @@ class Llama:
                                     self.reset()
                         else:
                             if self.verbose and self.speculative is None:
-                                print(f"Llama.generate: Draft token rejected. Truncating context to {sample_idx}.", file=sys.stderr)
+                                print(f"Llama.generate: Token mismatch. Truncating context to {sample_idx}.", file=sys.stderr)
                             if self.speculative is not None:
                                 speculative_native_rollbacks += 1
                             self._memory_seq_rm_or_raise(
@@ -2877,21 +3048,6 @@ class Llama:
                         pending_draft_count = len(draft_tokens)
                         speculative_drafted += len(draft_tokens)
 
-                # Deprecated stateless draft-model compatibility path.
-                elif self.draft_model is not None:
-                    if self.is_hybrid:
-                        if self.verbose:
-                            print("Llama.generate: Speculative decoding is skipped for Hybrid models.", file=sys.stderr)
-                    else:
-                        self.input_ids[self.n_tokens : self.n_tokens + len(tokens)] = tokens
-                        draft_tokens = self.draft_model(
-                            self.input_ids[: self.n_tokens + len(tokens)]
-                        )
-                        tokens.extend(
-                            draft_tokens.astype(int)[
-                                : self._n_ctx - self.n_tokens - len(tokens)
-                            ]
-                        )
         except KeyboardInterrupt:
             # Ctrl+C can arrive while a logits accessor synchronizes queued
             # decode work. Discard partial state instead of attempting rollback.
@@ -3585,7 +3741,6 @@ class Llama:
             + eos_tokens
         )
         text: bytes = b""
-        returned_tokens: int = 0
         stop = (
             stop if isinstance(stop, list) else [stop] if isinstance(stop, str) else []
         )
@@ -3623,7 +3778,12 @@ class Llama:
                 "logprobs is not supported for models created with logits_all=False"
             )
 
-        if self.cache and getattr(self, "speculative", None) is None:
+        # Do not store adapter-specific KV state in a cache keyed only by tokens.
+        use_cache = (
+            self.cache is not None and self.speculative is None
+            and not active_loras and control_vector is None
+        )
+        if use_cache and not self._ctx.has_active_adapters():
             live_prefix_length = Llama.longest_token_prefix(
                 self._input_ids, prompt_tokens, self.verbose
             )
@@ -3650,14 +3810,29 @@ class Llama:
                 if self.verbose:
                     print("Llama._create_completion: cache miss", file=sys.stderr)
 
-        if stopping_criteria is None:
-            stopping_criteria = StoppingCriteriaList([AbortCriteria(self._abort_event)])
-        else:
-            stopping_criteria.append(AbortCriteria(self._abort_event))
+        # Keep a caller's criteria reusable across requests and model instances.
+        stopping_criteria = StoppingCriteriaList(stopping_criteria or [])
+        stopping_criteria.append(AbortCriteria(self._abort_event))
 
-        finish_reason = "length"
-        multibyte_fix = 0
-        for token in self.generate(
+        def chunk(
+            value: str, scores: Optional[CompletionLogprobs],
+            reason: Optional[Literal["stop", "length", "abort"]] = None,
+        ) -> CreateCompletionStreamResponse:
+            """Package a text fragment or the single terminal event."""
+            return {
+                "id": completion_id, "object": "text_completion",
+                "created": created, "model": model_name,
+                "choices": [{
+                    "text": value, "index": 0, "logprobs": scores, "finish_reason": reason,
+                }],
+            }
+
+        output = (
+            _CompletionStream(self, prompt_tokens, len(prompt), stop_sequences, logprobs)
+            if stream or logprobs is not None else None
+        )
+        finish_reason: Literal["stop", "length", "abort"] = "length"
+        generated = self.generate(
             prompt_tokens,
             top_k=top_k,
             top_n_sigma=top_n_sigma,
@@ -3700,407 +3875,102 @@ class Llama:
             reasoning_budget_message=reasoning_budget_message,
             reasoning_start_in_prompt=reasoning_start_in_prompt,
             reasoning_start_max_tokens=reasoning_start_max_tokens,
-        ):
-            if (
-                not ignore_eos
-                and llama_cpp_lib.llama_vocab_is_eog(self._model.vocab, token)
-            ):
-                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+        )
+        try:
+            for token in generated:
+                if self._abort_event.is_set():
+                    break
+                if not ignore_eos and llama_cpp_lib.llama_vocab_is_eog(self._model.vocab, token):
+                    finish_reason = "stop"
+                    break
+
+                completion_tokens.append(token)
+                if output is not None:
+                    if output.append(completion_tokens):
+                        finish_reason = "stop"
+                        break
+                    part = output.pop() if stream else None
+                    if part is not None:
+                        yield chunk(*part)
+                        if self._abort_event.is_set():
+                            break
+                elif stop_sequences:
+                    text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+                    end = _stop_offset(text, stop_sequences)
+                    if end is not None:
+                        text = text[:end]
+                        finish_reason = "stop"
+                        break
+
+                if len(completion_tokens) >= max_tokens:
+                    break
+            else:
+                # generate() returns without yielding when a stopping criterion fires.
                 finish_reason = "stop"
-                break
+        finally:
+            # Reconcile any pending speculative verification, even on iterator.close().
+            close = getattr(generated, "close", None)
+            if close is not None:
+                close()
+            # Cancellation at yield can bypass native abort handling, including
+            # when the caller immediately closes the stream.
+            if stream and self._abort_event.is_set() and self.n_tokens:
+                self.reset()
 
-            if self._abort_event.is_set():
-                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
-                finish_reason = "abort"
-                break
-
-            completion_tokens.append(token)
-
-            all_text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
-
-            # Contains multi-byte UTF8
-            for k, char in enumerate(all_text[-3:]):
-                k = 3 - k
-                for num, pattern in [(2, 192), (3, 224), (4, 240)]:
-                    # Bitwise AND check
-                    if num > k and pattern & char == pattern:
-                        multibyte_fix = num - k
-
-            # Stop incomplete bytes from passing
-            if multibyte_fix > 0:
-                multibyte_fix -= 1
-                continue
-
-            any_stop = [s for s in stop_sequences if s in all_text]
-            if len(any_stop) > 0:
-                first_stop = any_stop[0]
-                text = all_text[: all_text.index(first_stop)]
-                finish_reason = "stop"
-                break
-
-            if stream:
-                remaining_tokens = completion_tokens[returned_tokens:]
-                remaining_text = self.detokenize(
-                    remaining_tokens,
-                    prev_tokens=prompt_tokens + completion_tokens[:returned_tokens],
-                )
-                remaining_length = len(remaining_text)
-
-                # We want to avoid yielding any characters from
-                # the generated text if they are part of a stop
-                # sequence.
-                first_stop_position = 0
-                for s in stop_sequences:
-                    for i in range(min(len(s), remaining_length), 0, -1):
-                        if remaining_text.endswith(s[:i]):
-                            if i > first_stop_position:
-                                first_stop_position = i
-                            break
-
-                token_end_position = 0
-
-                if logprobs is not None:
-                    # not sure how to handle this branch when dealing
-                    # with CJK output, so keep it unchanged
-                    for token in remaining_tokens:
-                        if token == bos_token_id:
-                            continue
-                        token_end_position += len(
-                            self.detokenize(
-                                [token],
-                                prev_tokens=prompt_tokens
-                                + completion_tokens[:returned_tokens],
-                            )
-                        )
-                        # Check if stop sequence is in the token
-                        if token_end_position > (
-                            remaining_length - first_stop_position
-                        ):
-                            break
-                        token_str = self.detokenize(
-                            [token],
-                            prev_tokens=prompt_tokens
-                            + completion_tokens[:returned_tokens],
-                        ).decode("utf-8", errors="ignore")
-                        text_offset = len(prompt) + len(
-                            self.detokenize(
-                                completion_tokens[:returned_tokens],
-                                prev_tokens=prompt_tokens
-                                + completion_tokens[:returned_tokens],
-                            ).decode("utf-8", errors="ignore")
-                        )
-                        token_offset = len(prompt_tokens) + returned_tokens
-                        if self._logits_all:
-                            logits = self._scores[token_offset - 1, :]
-                        else:
-                            logits = self._scores[0, :]
-                        current_logprobs = Llama.logits_to_logprobs(logits).tolist()
-                        sorted_logprobs = list(
-                            sorted(
-                                zip(current_logprobs, range(len(current_logprobs))),
-                                reverse=True,
-                            )
-                        )
-                        top_logprob = {
-                            self.detokenize([i]).decode(
-                                "utf-8", errors="ignore"
-                            ): logprob
-                            for logprob, i in sorted_logprobs[:logprobs]
-                        }
-                        top_logprob.update({token_str: current_logprobs[int(token)]})
-                        logprobs_or_none = {
-                            "tokens": [
-                                self.detokenize(
-                                    [token],
-                                    prev_tokens=prompt_tokens
-                                    + completion_tokens[:returned_tokens],
-                                ).decode("utf-8", errors="ignore")
-                            ],
-                            "text_offset": [text_offset],
-                            "token_logprobs": [current_logprobs[int(token)]],
-                            "top_logprobs": [top_logprob],
-                        }
-                        returned_tokens += 1
-                        yield {
-                            "id": completion_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [
-                                {
-                                    "text": self.detokenize(
-                                        [token],
-                                        prev_tokens=prompt_tokens
-                                        + completion_tokens[:returned_tokens],
-                                    ).decode("utf-8", errors="ignore"),
-                                    "index": 0,
-                                    "logprobs": logprobs_or_none,
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                else:
-                    while len(remaining_tokens) > 0:
-                        decode_success = False
-                        for i in range(1, len(remaining_tokens) + 1):
-                            try:
-                                bs = self.detokenize(
-                                    remaining_tokens[:i],
-                                    prev_tokens=prompt_tokens
-                                    + completion_tokens[:returned_tokens],
-                                )
-                                ts = bs.decode("utf-8")
-                                decode_success = True
-                                break
-                            except UnicodeError:
-                                pass
-                        else:
-                            break
-                        if not decode_success:
-                            # all remaining tokens cannot be decoded to a UTF-8 character
-                            break
-                        token_end_position += len(bs)
-                        if token_end_position > (
-                            remaining_length - first_stop_position
-                        ):
-                            break
-                        remaining_tokens = remaining_tokens[i:]
-                        returned_tokens += i
-
-                        yield {
-                            "id": completion_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [
-                                {
-                                    "text": ts,
-                                    "index": 0,
-                                    "logprobs": None,
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-
-            if len(completion_tokens) >= max_tokens:
-                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
-                finish_reason = "length"
-                break
-
-        if stopping_criteria is not None and stopping_criteria(
-            self._input_ids, self._scores[-1, :]
-        ):
-            text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
-            finish_reason = "stop"
-
-        # If the abort is triggered externally, force the `finish_reason` to be changed to "abort".
         if self._abort_event.is_set():
-            text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
             finish_reason = "abort"
 
-        if stream:
-            remaining_tokens = completion_tokens[returned_tokens:]
-            remaining_text = self.detokenize(
-                remaining_tokens,
-                prev_tokens=prompt_tokens + completion_tokens[:returned_tokens],
-            )
-            any_stop = [s for s in stop_sequences if s in remaining_text]
-            if len(any_stop) > 0:
-                end = min(remaining_text.index(stop) for stop in any_stop)
+        logprobs_or_none: Optional[CompletionLogprobs] = None
+        if output is not None:
+            part = output.pop(final=True)
+            if stream:
+                if part is not None:
+                    yield chunk(*part)
+                if self._abort_event.is_set():
+                    finish_reason = "abort"
+                yield chunk("", None, finish_reason)
             else:
-                end = len(remaining_text)
+                text_str, logprobs_or_none = part or ("", _empty_logprobs())
+        else:
+            if not stop_sequences:
+                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+            text_str = text.decode("utf-8", errors="ignore")
 
-            token_end_position = 0
-            for token in remaining_tokens:
-                token_end_position += len(
-                    self.detokenize(
-                        [token],
-                        prev_tokens=prompt_tokens + completion_tokens[:returned_tokens],
-                    )
-                )
-
-                logprobs_or_none: Optional[CompletionLogprobs] = None
-                if logprobs is not None:
-                    if token == bos_token_id:
-                        continue
-                    token_str = self.detokenize([token]).decode(
-                        "utf-8", errors="ignore"
-                    )
-                    text_offset = len(prompt) + len(
-                        self.detokenize(
-                            completion_tokens[:returned_tokens],
-                            prev_tokens=prompt_tokens
-                            + completion_tokens[:returned_tokens],
-                        )
-                    )
-                    token_offset = len(prompt_tokens) + returned_tokens - 1
-                    if self._logits_all:
-                        logits = self._scores[token_offset, :]
-                    else:
-                        logits = self._scores[0, :]
-                    current_logprobs = Llama.logits_to_logprobs(logits).tolist()
-                    sorted_logprobs = list(
-                        sorted(
-                            zip(current_logprobs, range(len(current_logprobs))),
-                            reverse=True,
-                        )
-                    )
-                    top_logprob = {
-                        self.detokenize([i]).decode("utf-8", errors="ignore"): logprob
-                        for logprob, i in sorted_logprobs[:logprobs]
-                    }
-                    top_logprob.update({token_str: current_logprobs[int(token)]})
-                    logprobs_or_none = {
-                        "tokens": [
-                            self.detokenize([token]).decode("utf-8", errors="ignore")
-                        ],
-                        "text_offset": [text_offset],
-                        "token_logprobs": [current_logprobs[int(token)]],
-                        "top_logprobs": [top_logprob],
-                    }
-
-                if token_end_position >= end:
-                    last_text = self.detokenize([token])
-                    if token_end_position == end - 1:
-                        break
-                    returned_tokens += 1
-                    yield {
-                        "id": completion_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "text": last_text[
-                                    : len(last_text) - (token_end_position - end)
-                                ].decode("utf-8", errors="ignore"),
-                                "index": 0,
-                                "logprobs": logprobs_or_none,
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    break
-                returned_tokens += 1
-                yield {
-                    "id": completion_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [
-                        {
-                            "text": self.detokenize([token]).decode(
-                                "utf-8", errors="ignore"
-                            ),
-                            "index": 0,
-                            "logprobs": logprobs_or_none,
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-            yield {
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": model_name,
-                "choices": [
-                    {
-                        "text": "",
-                        "index": 0,
-                        "logprobs": None,
-                        "finish_reason": finish_reason,
-                    }
-                ],
-            }
-            if self.cache and finish_reason != "abort" and getattr(self, "speculative", None) is None:
-                if self.verbose:
-                    print("Llama._create_completion: cache save", file=sys.stderr)
-                state = self.save_state()
-                self.cache[state.input_ids[:state.n_tokens].tolist()] = state
-                if self.verbose:
-                    print("Llama._create_completion: cache saved", file=sys.stderr)
-            return
-
-        if self.cache and finish_reason != "abort" and getattr(self, "speculative", None) is None:
+        if use_cache and finish_reason != "abort":
             if self.verbose:
                 print("Llama._create_completion: cache save", file=sys.stderr)
             state = self.save_state()
             self.cache[state.input_ids[:state.n_tokens].tolist()] = state
 
-        text_str = text.decode("utf-8", errors="ignore")
+        if stream:
+            return
 
         if echo:
-            text_str = prompt + text_str
+            skip_bos = int(bool(prompt_tokens) and prompt_tokens[0] == bos_token_id)
+            prefix = prompt_tokens[skip_bos:]
+            prompt_text = prompt if isinstance(prompt, str) else self.detokenize(prefix).decode("utf-8", "ignore")
+            text_str = prompt_text + text_str
+            if logprobs_or_none is not None and prefix and self.n_tokens >= len(prompt_tokens):
+                # The first echoed token has no preceding prediction.
+                echoed = _CompletionStream(self, [], 0, [], logprobs)
+                echoed.score_index = skip_bos - 1
+                history: List[int] = []
+                for token in prefix:
+                    history.append(token)
+                    echoed.append(history)
+                prompt_part = echoed.pop(final=True)
+                if prompt_part is not None and prompt_part[1] is not None:
+                    info = prompt_part[1]
+                    info["token_logprobs"][0] = None
+                    info["top_logprobs"][0] = None
+                    info["tokens"].extend(logprobs_or_none["tokens"])
+                    info["text_offset"].extend(logprobs_or_none["text_offset"])
+                    info["token_logprobs"].extend(logprobs_or_none["token_logprobs"])
+                    info["top_logprobs"].extend(logprobs_or_none["top_logprobs"])
+                    logprobs_or_none = info
 
         if suffix_token_id < 0 and suffix is not None:
             text_str = text_str + suffix
-
-        logprobs_or_none: Optional[CompletionLogprobs] = None
-        if logprobs is not None:
-            text_offset = 0 if echo else len(prompt)
-            token_offset = 0 if echo else len(prompt_tokens[1:])
-            text_offsets: List[int] = []
-            token_logprobs: List[Optional[float]] = []
-            tokens: List[str] = []
-            top_logprobs: List[Optional[Dict[str, float]]] = []
-
-            if echo:
-                # Remove leading BOS token if exists
-                all_tokens = (
-                    prompt_tokens[1 if prompt_tokens[0] == self.token_bos() else 0 :]
-                    + completion_tokens
-                )
-            else:
-                all_tokens = completion_tokens
-
-            all_token_strs = [
-                self.detokenize([token], prev_tokens=all_tokens[:i]).decode(
-                    "utf-8", errors="ignore"
-                )
-                for i, token in enumerate(all_tokens)
-            ]
-            all_logprobs = Llama.logits_to_logprobs(self._scores)[token_offset:]
-            # TODO: may be able to change this loop to use np.take_along_dim
-            for idx, (token, token_str, logprobs_token) in enumerate(
-                zip(all_tokens, all_token_strs, all_logprobs)
-            ):
-                if token == bos_token_id:
-                    continue
-                text_offsets.append(
-                    text_offset
-                    + len(
-                        self.detokenize(all_tokens[:idx]).decode(
-                            "utf-8", errors="ignore"
-                        )
-                    )
-                )
-                tokens.append(token_str)
-                sorted_logprobs = list(
-                    sorted(
-                        zip(logprobs_token, range(len(logprobs_token))), reverse=True
-                    )
-                )
-                token_logprobs.append(logprobs_token[int(token)])
-                top_logprob: Optional[Dict[str, float]] = {
-                    self.detokenize([i], prev_tokens=all_tokens[:idx]).decode(
-                        "utf-8", errors="ignore"
-                    ): logprob
-                    for logprob, i in sorted_logprobs[:logprobs]
-                }
-                top_logprob.update({token_str: logprobs_token[int(token)]})
-                top_logprobs.append(top_logprob)
-            # Weird idosincracy of the OpenAI API where
-            # token_logprobs and top_logprobs are null for
-            # the first token.
-            if echo and len(all_tokens) > 0:
-                token_logprobs[0] = None
-                top_logprobs[0] = None
-            logprobs_or_none = {
-                "tokens": tokens,
-                "text_offset": text_offsets,
-                "token_logprobs": token_logprobs,
-                "top_logprobs": top_logprobs,
-            }
 
         yield {
             "id": completion_id,
@@ -4300,9 +4170,8 @@ prompt: The prompt to generate text from.
             reasoning_start_max_tokens=reasoning_start_max_tokens,
         )
 
-        # Keep the native counters request-scoped even when verbose logging is
-        # disabled. The wrapper also guarantees that an abandoned streaming
-        # iterator prints its partial timings when it is explicitly closed.
+        # When timing is enabled, reset context counters per request even in
+        # quiet mode. Only verbose mode prints timings on completion or close.
         perf_enabled = (
             hasattr(self, "_ctx")
             and not getattr(getattr(self, "context_params", None), "no_perf", False)
@@ -4573,6 +4442,8 @@ prompt: The prompt to generate text from.
 
         Args:
             messages: A list of messages to generate a response for.
+            assistant_prefill: Continue the final assistant text after rendering the preceding history.
+            add_generation_prompt: Request an assistant prefix from templates that support it.
             functions: A list of functions to use for the chat completion.
             function_call: A function call to use for the chat completion.
             tools: A list of tools to use for the chat completion.
@@ -4734,6 +4605,7 @@ prompt: The prompt to generate text from.
             )
 
     def __getstate__(self):
+        kv_dir = self.context_params.kv_offload_dir
         return dict(
             model_path=self.model_path,
             model_shards=self.model_shards,
@@ -4767,6 +4639,7 @@ prompt: The prompt to generate text from.
             n_outputs_max_per_seq=self.context_params.n_outputs_max_per_seq,
             moe_cache_size=self.context_params.moe_cache_size,
             moe_cache_cpu_share=self.context_params.moe_cache_cpu_share,
+            kv_offload_dir=os.fsdecode(kv_dir) if kv_dir else None,
             n_threads=self.context_params.n_threads,
             n_threads_batch=self.context_params.n_threads_batch,
             ctx_type=self.context_params.ctx_type,
@@ -4787,16 +4660,13 @@ prompt: The prompt to generate text from.
             op_offload=self.context_params.op_offload,
             swa_full=self.context_params.swa_full,
             kv_unified= self.context_params.kv_unified,
-            # Sampling Params
             no_perf=self.context_params.no_perf,
-            last_n_tokens_size=self.last_n_tokens_size,
             # Backend Params
             numa=self.numa,
             # Chat Format Params
             chat_format=self.chat_format,
             chat_handler=self.chat_handler,
-            # Speculative Decidng
-            draft_model=self.draft_model,
+            # Speculative Decoding
             speculative=self.speculative_config,
             # KV cache quantization
             type_k=self.context_params.type_k,
@@ -4807,8 +4677,27 @@ prompt: The prompt to generate text from.
         )
 
     def __setstate__(self, state):
+        state = state.copy()
+        # Older pickles predate load_mode. Prefer an explicit mode when both exist.
+        flags = {key: state.pop(key) for key in self._LEGACY_LOAD_FLAGS if key in state}
+        if flags and "load_mode" not in state:
+            mode = llama_cpp_lib.llama_load_mode
+            if flags.get("use_direct_io"):
+                state["load_mode"] = mode.LLAMA_LOAD_MODE_DIRECT_IO
+            elif flags.get("use_mmap") and flags.get("use_mlock"):
+                state["load_mode"] = mode.LLAMA_LOAD_MODE_MMAP_MLOCK
+            elif flags.get("use_mmap"):
+                state["load_mode"] = mode.LLAMA_LOAD_MODE_MMAP
+            elif flags.get("use_mlock"):
+                state["load_mode"] = mode.LLAMA_LOAD_MODE_MLOCK
+            else:
+                state["load_mode"] = mode.LLAMA_LOAD_MODE_NONE
+        state.pop("last_n_tokens_size", None)
+        state.pop("mul_mat_q", None)
+        # Pre-0.4.12 pickles included this key even without a callback.
+        if state.get("draft_model") is None:
+            state.pop("draft_model", None)
         if "embedding" in state:
-            state = state.copy()
             legacy_embeddings = state.pop("embedding")
             state.setdefault("embeddings", legacy_embeddings)
         self.__init__(**state)
@@ -5007,12 +4896,16 @@ prompt: The prompt to generate text from.
         return self._model.n_embd_nextn()
 
     def n_layer(self) -> int:
-        """Return the number of model layers excluding NextN prediction layers."""
+        """Return the logical layer count excluding NextN prediction layers."""
         return self._model.n_layer()
 
     def n_layer_nextn(self) -> int:
         """Return the number of NextN prediction layers declared by the model."""
         return self._model.n_layer_nextn()
+
+    def n_layer_offload(self) -> int:
+        """Count weight layers for device placement, including NextN and excluding extra KV slots."""
+        return self._model.n_layer_offload()
 
     def n_layer_swa(self) -> int:
         """Return the number of layers using sliding-window attention."""

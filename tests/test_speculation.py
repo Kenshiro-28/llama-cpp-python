@@ -41,11 +41,14 @@ def test_backend_sampler_lifecycle_releases_resources_in_order(failure):
     engine.batch = SimpleNamespace(close=lambda: action("batch"))
     engine.draft_model = SimpleNamespace(close=lambda: action("model"))
     engine.draft_context = SimpleNamespace(
+        params=SimpleNamespace(no_perf=True),
         set_sampler=lambda seq, value: action("detach" if value is None else "attach") and failure != "rejected",
         close=lambda: action("context"),
     )
     with pytest.raises(RuntimeError, match=failure) if failure in ("build", "attach") else nullcontext():
-        engine._enable_backend_sampling(SimpleNamespace(LlamaSampler=lambda: sampler))
+        factory = Mock(return_value=sampler)
+        engine._enable_backend_sampling(SimpleNamespace(LlamaSampler=factory))
+    factory.assert_called_once_with(no_perf=True)
     assert engine._backend_sampling == (failure not in ("build", "attach", "rejected"))
     setup = ["build"] + ([] if failure == "build" else ["attach"])
     expected = (setup + ["sampler", "batch", "context", "model"] if failure == "rejected"
@@ -1139,6 +1142,7 @@ def test_mtp_initialization_reads_suppression_from_draft_model(monkeypatch, exte
 
     target_model, sidecar = model([30]), model([31])
     params = llama_cpp_lib.llama_context_default_params()
+    params.kv_offload_dir = b"/target/kv"
     params.n_rs_seq = 2
     params.n_ubatch = 128
     context = SimpleNamespace(n_batch=lambda: 8, get_ctx_other=lambda: ctypes.c_void_p(1) if shared else None,
@@ -1161,6 +1165,8 @@ def test_mtp_initialization_reads_suppression_from_draft_model(monkeypatch, exte
             assert engine._suppressed_tokens == ((31,) if external else (30,))
             assert engine.pending_h.shape == (8,) and engine.verify_h.shape == (0, 8)
     draft_params = make_context.call_args.kwargs["params"]
+    assert params.kv_offload_dir == b"/target/kv"
+    assert draft_params.kv_offload_dir == (None if external else params.kv_offload_dir)
     assert draft_params.n_ubatch == 128
     assert draft_params.n_rs_seq == 0
     assert params.n_rs_seq == 2

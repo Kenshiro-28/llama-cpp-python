@@ -1014,6 +1014,10 @@ llama_sampler_seq_config_p = ctypes.POINTER(llama_sampler_seq_config)
 #     size_t moe_cache_size; // device cache bytes for host-memory MoE experts, 0 = disabled [EXPERIMENTAL]
 #     float moe_cache_cpu_share; // share of cache misses computed on CPU instead of uploaded [EXPERIMENTAL]
 
+#     // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+#     // Linux and macOS only [EXPERIMENTAL]
+#     const char * kv_offload_dir;
+
 #     // Abort callback
 #     // if it returns true, execution of llama_decode() will be aborted
 #     // currently works only with CPU execution
@@ -1077,13 +1081,15 @@ class llama_context_params(ctypes.Structure):
 
         moe_cache_size (int): Device cache bytes for host-memory MoE experts, split among devices like layers; 0 disables it. Experimental.
         moe_cache_cpu_share (float): Share of MoE cache misses computed on CPU, from 0 to 1; 0 uploads all misses. Experimental.
+        kv_offload_dir (bytes or None): Directory for file-backed sparse attention K/V on Linux and macOS. None disables it.
 
         abort_callback (ggml_abort_callback): abort callback if it returns true, execution of llama_decode() will be aborted
         abort_callback_data (ctypes.ctypes.c_void_p): data for abort_callback
 
         embeddings (bool): if true, extract embeddings (together with logits, except for a pooling type other than NONE)
         offload_kqv (bool): whether to offload the KQV ops (including the KV cache) to GPU
-        no_perf (bool): whether to measure performance timings
+        no_perf (bool): True disables native prompt and token evaluation timing
+            (t_p_eval_ms and t_eval_ms). Token counts and load time remain available.
         op_offload(bool): whether to offload host tensor operations to device
         swa_full(bool): whether to use full-size SWA cache
         kv_unified(bool): use a unified buffer across the input sequences when computing the attention
@@ -1122,6 +1128,7 @@ class llama_context_params(ctypes.Structure):
         type_v: int
         moe_cache_size: int
         moe_cache_cpu_share: float
+        kv_offload_dir: Optional[bytes]
         abort_callback: Callable[[ctypes.c_void_p], bool]
         abort_callback_data: ctypes.c_void_p
         embeddings: bool
@@ -1162,6 +1169,7 @@ class llama_context_params(ctypes.Structure):
         ("type_v", ctypes.c_int),
         ("moe_cache_size", ctypes.c_size_t),
         ("moe_cache_cpu_share", ctypes.c_float),
+        ("kv_offload_dir", ctypes.c_char_p),
         ("abort_callback", ggml_abort_callback),
         ("abort_callback_data", ctypes.c_void_p),
         ("embeddings", ctypes.c_bool),
@@ -1385,7 +1393,9 @@ class llama_sampler_chain_params(ctypes.Structure):
     """Parameters for llama_sampler_chain
 
     Attributes:
-        no_perf (bool): whether to measure performance timings"""
+        no_perf (bool): True disables timing of sampler chain apply and accept
+            (t_sample_ms). The chain still counts accepted tokens (n_sample).
+    """
 
     if TYPE_CHECKING:
         no_perf: bool
@@ -1496,7 +1506,7 @@ def llama_model_default_params() -> llama_model_params:
     llama_context_params,
 )
 def llama_context_default_params() -> llama_context_params:
-    """Get default parameters for llama_context"""
+    """Return native context defaults, including no_perf=True."""
     ...
 
 
@@ -1507,7 +1517,7 @@ def llama_context_default_params() -> llama_context_params:
     llama_sampler_chain_params,
 )
 def llama_sampler_chain_default_params() -> llama_sampler_chain_params:
-    """Get default parameters for llama_sampler_chain"""
+    """Return native sampler chain defaults, including no_perf=True."""
     ...
 
 
@@ -5695,6 +5705,30 @@ def llama_arch_supports_mixed_batch(arch: int) -> bool:
     ...
 
 
+# LLAMA_API int32_t llama_batch_ext_add_embd_tensor(
+#         llama_batch_ext * batch, llama_seq_id seq_id, const ggml_tensor * src,
+#         int32_t offset, int32_t n_tokens);
+@ctypes_function_llama_ext(
+    [
+        "llama_batch_ext_add_embd_tensor",
+        "?llama_batch_ext_add_embd_tensor@@YAHPEAUllama_batch_ext@@HPEBUggml_tensor@@HH@Z",
+        "__Z31llama_batch_ext_add_embd_tensorP15llama_batch_extiPK11ggml_tensorii",
+        "_Z31llama_batch_ext_add_embd_tensorP15llama_batch_extiPK11ggml_tensorii",
+    ],
+    [llama_batch_ext_p_ctypes, llama_seq_id, ggml_tensor_p, ctypes.c_int32, ctypes.c_int32],
+    ctypes.c_int32,
+    required=False,
+)
+def llama_batch_ext_add_embd_tensor(
+    batch: llama_batch_ext_p, seq_id: int, src: ggml_tensor_p, offset: int, n_tokens: int, /
+) -> int:
+    """Copy contiguous F32 rows and return the first batch index or a negative error.
+
+    The source must be ready to read and can be released on return. Set positions separately.
+    """
+    ...
+
+
 # // FIXME temporary function for better error messages
 # LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 @ctypes_function_llama_ext(
@@ -6028,6 +6062,23 @@ def llama_model_n_devices(
     """Return the number of device entries assigned to this model."""
     ...
 
+# LLAMA_API uint32_t llama_model_n_layer_offload(const struct llama_model * model);
+@ctypes_function_llama_ext(
+    [
+        "llama_model_n_layer_offload",
+        "?llama_model_n_layer_offload@@YAIPEBUllama_model@@@Z",
+        "__Z27llama_model_n_layer_offloadPK11llama_model",
+        "_Z27llama_model_n_layer_offloadPK11llama_model",
+    ],
+    [llama_model_p_ctypes],
+    ctypes.c_uint32,
+    required=False,
+)
+def llama_model_n_layer_offload(model: llama_model_p, /) -> int:
+    """Count weight layers for device placement, including NextN and excluding extra KV slots."""
+    ...
+
+
 # LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 @ctypes_function_llama_ext(
     [
@@ -6289,6 +6340,10 @@ def llama_get_embeddings_pool_span(ctx: llama_context_p, span: int, /) -> Ctypes
 def llama_n_spans_max(ctx: llama_context_p, /) -> int:
     """Return the maximum number of spans accepted in one microbatch."""
     ...
+
+
+# define LLAMA_MAX_POOL_SPANS 64
+LLAMA_MAX_POOL_SPANS = 64
 
 
 # LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);

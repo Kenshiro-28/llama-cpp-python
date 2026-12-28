@@ -179,6 +179,12 @@ class LlamaModel:
     def n_layer_nextn(self) -> int:
         return llama_cpp.llama_model_n_layer_nextn(self.model)
 
+    def n_layer_offload(self) -> int:
+        """Return the native weight layer count used for device placement."""
+        if self.model is None:
+            raise RuntimeError("Cannot query offload layers on a closed model")
+        return llama_cpp.llama_model_n_layer_offload(self.model)
+
     def n_layer_swa(self) -> int:
         """Count layers that use sliding-window attention."""
         return llama_cpp.llama_model_n_layer_swa(self.model)
@@ -1669,6 +1675,9 @@ class LlamaContext:
 
     # LoRA / ALoRA Dynamic Routing Methods
 
+    def has_active_adapters(self) -> bool:
+        return self._loras_applied or self._cvec_applied
+
     def clear_loras(self):
         """
         Clears all currently applied LoRA weights from the context.
@@ -3026,32 +3035,31 @@ class LlamaTokenDataArray:
         self._default_ids = np.arange(self.n_vocab, dtype=np.intc)
         self._id_view[:] = self._default_ids
 
-        # Construct the llama_cpp C structure.
-        # 'data' is assigned a direct pointer to the underlying NumPy memory buffer.
+        # Keep the original allocation separate from the sampler's mutable window.
+        self._base_ptr = self.candidates_data.ctypes.data_as(llama_cpp.llama_token_data_p)
         self.candidates = llama_cpp.llama_token_data_array(
-            data=self.candidates_data.ctypes.data_as(llama_cpp.llama_token_data_p),
+            data=self._base_ptr,
             size=self.n_vocab,
             selected=-1,
             sorted=False,
         )
 
     def copy_logits(self, logits: npt.NDArray[np.single]):
-        """
-        Synchronizes the memory buffer with new logit data from the model.
-        """
-        # Step 1: Transfer new logits from the model output to our working buffer.
+        """Restore the full vocabulary before sampling or grammar resampling."""
         self._logit_view[:] = logits
-
-        # Step 2: Critical Reset.
-        # Samplers (like top-k or top-p) reorder elements in memory during processing.
-        # We must reset token IDs every step to ensure logical consistency for the next run.
         self._id_view[:] = self._default_ids
-
-        # Step 3: Metadata update.
-        # Inform the llama.cpp backend that the buffer is full and currently unsorted.
+        # Samplers can reorder candidates and XTC can also advance data.
+        self.candidates.data = self._base_ptr
         self.candidates.size = self.n_vocab
         self.candidates.sorted = False
         self.candidates.selected = -1
+
+    def selected_token(self) -> int:
+        candidates = self.candidates
+        selected = candidates.selected
+        if not 0 <= selected < candidates.size:
+            raise RuntimeError("Sampler did not select a valid candidate")
+        return int(candidates.data[selected].id)
 
     def close(self):
         """
@@ -3070,6 +3078,7 @@ class LlamaTokenDataArray:
 
         # Setting to None ensures no stale pointer references remain.
         self.candidates = None
+        self._base_ptr = None
 
     def __del__(self):
         # Ensures memory cleanup in case close() was not called explicitly.
@@ -3203,7 +3212,7 @@ class LlamaSamplingParams:
     mirostat_eta: float = 0.10       # learning rate
 
     ignore_eos: bool = False
-    no_perf: bool = False            # disable performance metrics
+    no_perf: bool = False            # skip native sampler timing, keep the accept count
     timing_per_token: bool = False
     backend_sampling: bool = False
     user_sampling_config: int = 0    # bitfield to track user-specified samplers
@@ -3431,7 +3440,7 @@ class LlamaSamplingContext:
         self._cur_p = None
         self.sampler_chain = None
         self.grammar_sampler = None
-        self.reasoning_budget_sampler = None
+        self.reasoning_budget_sampler: Optional[ReasoningBudgetSampler] = None
         self._logits_view = None
         self._logits_ptr_addr = None
         self._single_token = None
@@ -3439,9 +3448,6 @@ class LlamaSamplingContext:
 
         self.vocab = llama_cpp.llama_model_get_vocab(model.model)
         self.n_vocab = model.n_vocab()
-
-        lparams = llama_cpp.llama_sampler_chain_default_params()
-        lparams.no_perf = params.no_perf
 
         # Llama resolves -1 against its runtime context before reaching here.
         # Standalone internal callers only have the model's training capacity.
@@ -3457,10 +3463,6 @@ class LlamaSamplingContext:
             )
         self.prev = deque(maxlen=max(self.params.n_prev, 32))
 
-        # Reusable numpy logits view
-        self._logits_view = None
-        self._logits_ptr_addr = None
-
         self._single_token = llama_cpp.llama_token_data()
         self._single_array = llama_cpp.llama_token_data_array(
             data=ctypes.pointer(self._single_token),
@@ -3469,14 +3471,11 @@ class LlamaSamplingContext:
             sorted=False,
         )
 
-        # Active Python reasoning-budget sampler for this sampling context.
-        self.reasoning_budget_sampler: Optional[ReasoningBudgetSampler] = None
-
         # Sampler chain
         if _existing_sampler:
             self.sampler_chain = _existing_sampler
         else:
-            self.sampler_chain = LlamaSampler()
+            self.sampler_chain = LlamaSampler(no_perf=params.no_perf)
             self._build_sampler_chain()
 
         # Grammar sampler
@@ -3690,7 +3689,7 @@ class LlamaSamplingContext:
     def accept(self, token: int, accept_grammar: bool):
         """
         Accepts a token into the sampler state.
-        MUST be called after sampling to update repetition penalties, grammar state, etc.
+        Call after sample() only. sample_and_accept() already updates sampler state.
 
         Args:
             token: The token ID selected.
@@ -3699,6 +3698,30 @@ class LlamaSamplingContext:
             self.grammar_sampler.accept(token)
         self.sampler_chain.accept(token)
         self.prev.append(token)
+
+    def sample_and_accept(
+        self,
+        ctx: LlamaContext,
+        idx: int = -1,
+        *,
+        logits: Optional[npt.NDArray[np.single]] = None,
+    ) -> int:
+        """Sample one generation output and advance the sampler exactly once."""
+        if (
+            logits is None
+            and self.grammar_sampler is None
+            and not self.params.custom_samplers
+            and self.params.reasoning_budget < 0
+            and not ctx._sampler_refs
+        ):
+            # llama_sampler_sample reuses the chain's candidates and accepts
+            # the token internally. Only the Python history remains to update.
+            token = self.sampler_chain.sample(ctx, idx)
+            self.prev.append(token)
+        else:
+            token = self.sample(ctx, idx=idx, logits=logits)
+            self.accept(token, accept_grammar=True)
+        return token
 
     def sample(
         self,
@@ -3750,26 +3773,16 @@ class LlamaSamplingContext:
                 ctypes.byref(cur_p.candidates)
             )
 
-            llama_cpp.llama_sampler_apply(
-                self.sampler_chain.sampler,
-                ctypes.byref(cur_p.candidates)
-            )
-            # grammar-first return directly
-            selected = cur_p.candidates.selected
-            return int(cur_p._id_view[selected])
-
-
         # 5. sampling chain
         llama_cpp.llama_sampler_apply(
             self.sampler_chain.sampler,
             ctypes.byref(cur_p.candidates)
         )
 
-        selected = cur_p.candidates.selected
-        token = int(cur_p._id_view[selected])
+        token = cur_p.selected_token()
 
         # 6. grammar rejection sampling
-        if self.grammar_sampler:
+        if self.grammar_sampler and not grammar_first:
 
             self._single_token.id = token
             self._single_token.logit = 1.0
@@ -3798,8 +3811,7 @@ class LlamaSamplingContext:
                 ctypes.byref(cur_p.candidates)
             )
 
-            selected = cur_p.candidates.selected
-            token = int(cur_p._id_view[selected])
+            token = cur_p.selected_token()
 
         return token
 
@@ -4465,13 +4477,14 @@ class ReasoningBudgetSampler(CustomSampler):
         return cloned.get_sampler()
 
 class LlamaSampler:
-    def __init__(self, existing_sampler_p: Optional[llama_cpp.llama_sampler_p] = None):
+    def __init__(self, existing_sampler_p: Optional[llama_cpp.llama_sampler_p] = None, *, no_perf: bool = False):
         if existing_sampler_p:
             self.sampler = existing_sampler_p
         else:
-            # Initialize new chain
+            # New chains follow common_params_sampling (no_perf=False by default).
+            # An existing chain already carries its native timing setting.
             params = llama_cpp.llama_sampler_chain_default_params()
-            params.no_perf = False
+            params.no_perf = no_perf
             self.sampler = llama_cpp.llama_sampler_chain_init(params)
 
         self.samplers: List[llama_cpp.llama_sampler_p] = []

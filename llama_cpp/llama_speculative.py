@@ -243,17 +243,8 @@ class SpecConfig:
     draft_p_split: float = 0.1  # speculative decoding split probability
     draft_p_min: float = 0.0    # minimum speculative decoding probability (greedy)
 
-    # Optional draft model path
-    # Used by:
-    #   - DRAFT_SIMPLE
-    #   - DRAFT_EAGLE3
-    #   - DRAFT_DFLASH
-    #   - DRAFT_DSPARK
-    #   - DRAFT_DFLASH2
-    #   - DRAFT_LILICORR
-    #   - DRAFT_MTP (optional)
-    #
-    draft_model_path: Optional[str] = None # draft model for speculative decoding
+    # Required for DFlash-family engines and external MTP. Omit for built-in MTP.
+    draft_model_path: Optional[str] = None
 
     # draft model runtime
     draft_n_gpu_layers: Union[int, Literal["auto", "all"]] = "auto"
@@ -281,7 +272,7 @@ class SpecConfig:
     # ngram-map
     ngram_size_n: int = 12       # ngram size for lookup
     ngram_size_m: int = 48       # mgram size for speculative tokens
-    ngram_min_hits: int = 1      # minimum hits at ngram/mgram lookup for mgram to be proposed
+    ngram_min_hits: int = 1      # minimum stored observations per key in K4V
     ngram_max_entries_per_key: Optional[int] = None  # Python backend extension
 
     # ngram-mod
@@ -421,27 +412,13 @@ class SpecConfig:
             )
 
 
-class LlamaDraftModel(abc.ABC):
-    """Legacy stateless draft-model API kept for compatibility.
-
-    New code should pass :class:`SpecConfig` through ``Llama(speculative=...)``.
-    """
-
-    @abc.abstractmethod
-    def __call__(
-        self, input_ids: npt.NDArray[np.intc], /, **kwargs: Any
-    ) -> npt.NDArray[np.intc]:
-        raise NotImplementedError()
-
-
 class LlamaSpecEngine(abc.ABC):
     """Interface for a stateful speculative-decoding backend.
 
-    A generation request normally calls ``begin`` once, then repeats
-    ``process -> draft -> accept``. Rejected verification batches may also use
-    the checkpoint/rollback methods before the next iteration. Implementations
-    may own native resources, but the target model and target context remain
-    owned by :class:`Llama`.
+    Prompt processing can run before ``begin()``. Each step proposes tokens
+    through ``draft_at_position()`` and processes the target's verification
+    rows. Hybrid rejection can use rollback or replay instead of ``accept()``.
+    The target model and context remain owned by :class:`Llama`.
     """
 
     supports_predecoded_media = False
@@ -604,8 +581,8 @@ class LlamaNGramMapDecoding(LlamaSpecEngine):
         This is memory-efficient and similar to llama.cpp's ngram-map-k behavior.
 
     - "ngram-map-k4v":
-        Key-to-value mode. Stores n-gram key -> continuation tokens.
-        This uses more memory, but can return cached continuations directly.
+        Stores complete continuations per key. The most frequent continuation
+        must occur at least twice as often as all alternatives combined.
 
     This class does not use a draft model. It only speculates from already verified
     token history. Therefore, rejected tokens are handled naturally when the next
@@ -641,8 +618,8 @@ class LlamaNGramMapDecoding(LlamaSpecEngine):
                 "NGRAM_MAP_K4V" stores matched continuation values directly.
 
             min_hits:
-                Minimum number of historical matches required before returning a draft.
-                Use 1 for maximum recall. Use >1 to reduce low-confidence drafts.
+                Minimum number of stored observations for a K4V key before
+                voting on its continuations. Ignored in K mode.
 
             max_entries_per_key:
                 Optional memory cap per n-gram key. K4V defaults to four
@@ -1089,14 +1066,15 @@ class _LlamaModelDraftEngine(LlamaSpecEngine):
 
     @staticmethod
     def _copy_draft_context_params(
-        context_params: Any, pooling_type_unspecified: int
+        context_params: Any, pooling_type_unspecified: int, *, has_draft_model: bool = False
     ) -> Any:
         """Copy target parameters without embedding/pooling mode or MoE caching.
 
         This mirrors ``common_base_params_to_speculative`` in llama.cpp. Draft
         contexts configure hidden-state extraction themselves and must not
         inherit a target embedding request or its pooling behavior. MoE caching
-        is reserved for the target context.
+        is reserved for the target context. Only an internal MTP head inherits
+        the target's file-backed K/V directory.
         """
         params = type(context_params).from_buffer_copy(context_params)
         params.embeddings = False
@@ -1104,6 +1082,8 @@ class _LlamaModelDraftEngine(LlamaSpecEngine):
         # llama.cpp reserves the host-expert device cache for the target context.
         params.moe_cache_size = 0
         params.moe_cache_cpu_share = 0.0
+        # Reassign the string because from_buffer_copy only copies its address.
+        params.kv_offload_dir = None if has_draft_model else context_params.kv_offload_dir
         return params
 
     def _init_model_draft_engine(
@@ -1255,7 +1235,8 @@ class _LlamaModelDraftEngine(LlamaSpecEngine):
         constructing ``LlamaContext``.
         """
         params = self._copy_draft_context_params(
-            context_params, self._llama_cpp_lib.LLAMA_POOLING_TYPE_UNSPECIFIED
+            context_params, self._llama_cpp_lib.LLAMA_POOLING_TYPE_UNSPECIFIED,
+            has_draft_model=bool(self.config.draft_model_path),
         )
         params.n_ctx = target_context.n_ctx()
         if self.config.draft_n_ubatch:
@@ -1282,7 +1263,10 @@ class _LlamaModelDraftEngine(LlamaSpecEngine):
         """
         if not self.config.draft_backend_sampling:
             return
-        backend_sampler = internals.LlamaSampler()
+        # Several draft samplers in llama.cpp common/speculative.cpp explicitly
+        # set no_perf=false. Here the draft context inherits the target setting,
+        # so Llama(no_perf=True) also disables timing for this backend chain.
+        backend_sampler = internals.LlamaSampler(no_perf=self.draft_context.params.no_perf)
         # Register ownership before setup so constructor failure cleanup handles
         # both partially built chains and a failed native attachment.
         self._backend_sampler = backend_sampler
