@@ -1,0 +1,62 @@
+name: Update MAGI release branch
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "5 16 * * *"
+
+permissions:
+  contents: write
+
+concurrency: update-magi-release
+
+jobs:
+  update:
+    if: github.repository == 'Kenshiro-28/llama-cpp-python' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out MAGI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/MAGI
+
+      - name: Update MAGI to the latest JamePeng release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TAG="$(gh api repos/JamePeng/llama-cpp-python/releases/latest --jq '.tag_name')"
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          echo "Latest release tag: $TAG"
+          git fetch --depth=1 --no-tags https://github.com/JamePeng/llama-cpp-python.git \
+            "refs/tags/$TAG"
+          RELEASE_COMMIT="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+          echo "Release commit: $RELEASE_COMMIT"
+
+          # Mirror the release while preserving the fork's workflow files.
+          git restore --source="$RELEASE_COMMIT" --staged --worktree -- \
+            . ':(exclude).github/workflows'
+
+          if ! git diff --cached --quiet -- .github/workflows; then
+            echo "Refusing to modify GitHub workflow files." >&2
+            exit 1
+          fi
+
+          if git diff --cached --quiet; then
+            echo "MAGI already tracks the latest release."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Sync MAGI to $TAG" -m "Upstream commit: $RELEASE_COMMIT"
+          git push origin HEAD:refs/heads/MAGI
